@@ -4,7 +4,7 @@
 
 The N64 game, recompiled to run directly on the New 3DS. It is not an emulator. There was no decompilation or PC port to start from, so the game was recompiled from scratch.
 
-<img src="images/cover.png" alt="Fan-made box cover" width="420">
+![cover](images/cover.png)
 
 ## Support
 
