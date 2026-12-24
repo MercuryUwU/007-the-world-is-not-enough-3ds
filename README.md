@@ -1,6 +1,6 @@
 # 007 The World Is Not Enough for 3DS
 
-> **Version 0.8.** Tested on a New 3DS.
+> **Version 1.0.** Tested on a New 3DS.
 
 The N64 game, recompiled to run directly on the New 3DS. It is not an emulator. There was no decompilation or PC port to start from, so the game was recompiled from scratch.
 
@@ -12,7 +12,7 @@ Donations are very much appreciated, but never required: ☕ [ko-fi.com/mercuryu
 
 ## Download
 
-- [Download 0.8 (.zip)](downloads/TWINE-3DS-v0.8.zip): `.cia` for FBI and `.3dsx` for the Homebrew Launcher.
+- [Download 1.0 (.zip)](downloads/TWINE-3DS-v1.0.zip): `.cia` for FBI and `.3dsx` for the Homebrew Launcher.
 
 **No ROM is included.** You need your own copy: 007 The World Is Not Enough (Europe) (En,Fr,De), 32 MB, game code NO7P, md5 `34ab1dea3111a233a8b5c5679de22e83`. No other region works.
 
@@ -23,8 +23,9 @@ Your New 3DS, New 3DS XL or New 2DS XL needs custom firmware (Luma3DS).
 2. Put your ROM (any file name) in `/3ds/007TWINE/` (or `/roms/n64/`) on the SD card.
 3. Install `007TWINE3DS.cia` with FBI, or start `TWINE3DS.3dsx` from the Homebrew Launcher.
 
-## New in 0.8
+## New in 1.0
 
+- First full release: the same build as 0.8, with a new version number.
 - Fixed the choppy, slow sound: the game now makes as much sound as the console plays.
 - The picture is back to the 0.4 look (the 0.6 stretch is undone).
 - Bottom screen with save, load, sound and settings buttons.

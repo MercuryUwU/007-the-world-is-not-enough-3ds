@@ -33,7 +33,7 @@ target_link_libraries(TWINE3DS PRIVATE
     recomp_3ds rt64_3ds RecompiledFuncs ultramodern librecomp citro3d ctru m)
 target_link_options(TWINE3DS PRIVATE "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/TWINE3DS.map")
 
-set(G_VERSION "v0.1")
+set(G_VERSION "v1.0")
 set(G_TITLE "007 The World Is Not Enough")
 set(G_DESCRIPTION "007 TWINE for 3DS ${G_VERSION} - native port")
 add_3dsx(TWINE3DS TITLE "${G_TITLE}" DESCRIPTION "${G_DESCRIPTION}"

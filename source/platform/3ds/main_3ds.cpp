@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
     desc.get_game_thread_name = get_game_thread_name;
     desc.rom_room_mb = 12;   // 32 MB ROM
 
-    desc.render.game_name = "007 TWINE v0.8";
+    desc.render.game_name = "007 TWINE v1.0";
     desc.panel_color = 0x26231C;   // touch panel background
     desc.panel_hint = "L: Z   R: R   X Y ZL ZR: C buttons";
     desc.render.gbi = rt64_3ds::Gbi::F3DEX2;    // F3DEX fifo 2.08
