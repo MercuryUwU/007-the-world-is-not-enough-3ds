@@ -1,0 +1,1448 @@
+From 3ad03b4dc862b4d810cb6470cf33016f8d588d83 Mon Sep 17 00:00:00 2001
+From: claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 01:41:41 +0000
+Subject: [PATCH 1/3] Save states: game threads on a static stack pool,
+ park/snapshot/restore at the idle thread
+
+---
+ librecomp/src/overlays.cpp                    |  49 ++
+ librecomp/src/recomp.cpp                      |  14 +-
+ ultramodern/CMakeLists.txt                    |   1 +
+ ultramodern/include/ultramodern/savestate.hpp |  82 ++
+ .../include/ultramodern/ultramodern.hpp       |  11 +
+ ultramodern/src/events.cpp                    | 171 +++-
+ ultramodern/src/mesgqueue.cpp                 |  20 +
+ ultramodern/src/savestate.cpp                 | 727 ++++++++++++++++++
+ ultramodern/src/scheduling.cpp                |   1 +
+ ultramodern/src/threads.cpp                   |  16 +-
+ ultramodern/src/timer.cpp                     |  73 +-
+ 11 files changed, 1156 insertions(+), 9 deletions(-)
+ create mode 100644 ultramodern/include/ultramodern/savestate.hpp
+ create mode 100644 ultramodern/src/savestate.cpp
+
+diff --git a/librecomp/src/overlays.cpp b/librecomp/src/overlays.cpp
+index 8c8e5d1..5a0d2a1 100644
+--- a/librecomp/src/overlays.cpp
++++ b/librecomp/src/overlays.cpp
+@@ -465,3 +465,52 @@ std::span<const RelocEntry> recomp::overlays::get_patch_section_relocs(uint16_t
+ std::span<const uint8_t> recomp::overlays::get_patch_binary() {
+     return std::span{ reinterpret_cast<const uint8_t*>(patch_data.data()), patch_data.size() };
+ }
++
++// Save states (ultramodern/savestate.hpp): the overlays loaded and where, in
++// load order, and the section address table.
++void recomp_overlays_state_save(std::vector<uint8_t>& out) {
++    const uint32_t version = 1;
++    const uint32_t n = (uint32_t)loaded_sections.size();
++    const uint32_t total = (uint32_t)sections_info.total_num_sections;
++    const size_t at = out.size();
++    out.resize(at + 12 + n * 8 + total * 4);
++    uint8_t* p = out.data() + at;
++    memcpy(p, &version, 4); memcpy(p + 4, &n, 4); memcpy(p + 8, &total, 4);
++    p += 12;
++    for (const LoadedSection& ls : loaded_sections) {
++        const int32_t ram = ls.loaded_ram_addr;
++        const uint32_t idx = (uint32_t)ls.section_table_index;
++        memcpy(p, &ram, 4); memcpy(p + 4, &idx, 4);
++        p += 8;
++    }
++    if (total != 0) memcpy(p, section_addresses, total * 4);
++}
++
++bool recomp_overlays_state_load(const uint8_t* data, size_t size) {
++    if (size == 0) return loaded_sections.empty();
++    uint32_t version, n, total;
++    if (size < 12) return false;
++    memcpy(&version, data, 4); memcpy(&n, data + 4, 4); memcpy(&total, data + 8, 4);
++    if (version != 1 || total != sections_info.total_num_sections || size != 12 + (size_t)n * 8 + (size_t)total * 4) return false;
++    for (uint32_t i = 0; i < n; i++) {
++        uint32_t idx;
++        memcpy(&idx, data + 12 + i * 8 + 4, 4);
++        if (idx >= sections_info.num_code_sections) return false;
++    }
++    // Unload everything, then load the state's sections in its order.
++    for (const LoadedSection& ls : loaded_sections) {
++        const SectionTableEntry& section = sections_info.code_sections[ls.section_table_index];
++        for (size_t f = 0; f < section.num_funcs; f++) {
++            func_map.erase(section.funcs[f].offset + ls.loaded_ram_addr);
++        }
++        section_addresses[section.index] = section.ram_addr;
++    }
++    loaded_sections.clear();
++    for (uint32_t i = 0; i < n; i++) {
++        int32_t ram; uint32_t idx;
++        memcpy(&ram, data + 12 + i * 8, 4); memcpy(&idx, data + 12 + i * 8 + 4, 4);
++        load_overlay(idx, ram);
++    }
++    if (total != 0) memcpy(section_addresses, data + 12 + n * 8, total * 4);
++    return true;
++}
+diff --git a/librecomp/src/recomp.cpp b/librecomp/src/recomp.cpp
+index 155e5b5..9204f0c 100644
+--- a/librecomp/src/recomp.cpp
++++ b/librecomp/src/recomp.cpp
+@@ -1,3 +1,7 @@
++#include "ultramodern/savestate.hpp"
++void recomp_overlays_state_save(std::vector<uint8_t>& out);
++bool recomp_overlays_state_load(const uint8_t* data, size_t size);
++extern size_t ultramodern_mem_size_value;
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -1094,8 +1098,11 @@ void recomp::start(const recomp::Configuration& cfg) {
+     // line of its own.
+     static_assert(allocation_size == mem_size, "the 3DS commits the whole RDRAM region");
+     static_assert(mem_size % 0x1000 == 0, "aligned_alloc needs a multiple of the alignment");
+-    uint8_t* rdram_block = reinterpret_cast<uint8_t*>(std::aligned_alloc(0x1000, mem_size + 0x1000));
+-    alloc_failed = (rdram_block == nullptr);
++    // A static block (it was aligned_alloc'd): at the same address in every
++    // session, which save states need (ultramodern/savestate.hpp).
++    alignas(0x1000) static uint8_t rdram_storage[mem_size + 0x1000];
++    uint8_t* rdram_block = rdram_storage;
++    alloc_failed = false;
+     rdram = alloc_failed ? nullptr : rdram_block + 0x1000;
+     if (!alloc_failed) {
+         std::memset(rdram_block, 0, mem_size + 0x1000);
+@@ -1119,6 +1126,9 @@ void recomp::start(const recomp::Configuration& cfg) {
+     }
+ 
+     recomp::register_heap_exports();
++    ultramodern::savestate::set_rdram(rdram);
++    ultramodern_mem_size_value = mem_size;
++    ultramodern::savestate::register_chunk(0x4F564C59u /* OVLY */, recomp_overlays_state_save, recomp_overlays_state_load);
+     recomp::mods::register_config_exports();
+     recomp::mods::register_hook_exports();
+ 
+diff --git a/ultramodern/CMakeLists.txt b/ultramodern/CMakeLists.txt
+index 70036a3..f5b4262 100644
+--- a/ultramodern/CMakeLists.txt
++++ b/ultramodern/CMakeLists.txt
+@@ -16,6 +16,7 @@ add_library(ultramodern STATIC
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/misc_ultra.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/renderer_context.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/rsp.cpp"
++    "${CMAKE_CURRENT_SOURCE_DIR}/src/savestate.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/scheduling.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/task_win32.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/threadqueue.cpp"
+diff --git a/ultramodern/include/ultramodern/savestate.hpp b/ultramodern/include/ultramodern/savestate.hpp
+new file mode 100644
+index 0000000..acfc3cd
+--- /dev/null
++++ b/ultramodern/include/ultramodern/savestate.hpp
+@@ -0,0 +1,82 @@
++#ifndef __ULTRAMODERN_SAVESTATE_HPP__
++#define __ULTRAMODERN_SAVESTATE_HPP__
++
++// Save states: a snapshot of the whole running game (RDRAM, every game
++// thread's stack and registers, and the runtime's host state the game can
++// see), written to a file and loaded back in the same or a later session.
++//
++// How. Only one game thread runs at a time; every other one waits in
++// wait_for_resumed. On the 3DS (UM_SAVESTATES) a game thread runs on a stack
++// from a static pool, so its frames sit at the same addresses every session,
++// and it waits ("parks") on a second, small stack after saving its registers:
++// its own stack is then idle and can be copied out or overwritten. RDRAM is a
++// static block too. The idle thread (pause_self) takes the snapshot when it
++// runs, the one moment every other game thread is parked, once the RSP and
++// RDP have no task in flight and no event message is queued: a task the game
++// submits meanwhile is held back and kept in the state. Loading writes it all
++// back and resumes each thread where the state left it.
++//
++// A state loads only into the same executable (a hash of its code), with the
++// same game threads alive (they are created at boot by most games).
++
++#include <cstdint>
++#include <cstddef>
++#include <vector>
++#include "ultramodern/ultra64.h"
++
++struct UltraThreadContext;
++
++namespace ultramodern {
++namespace savestate {
++
++enum class Op : int { None = 0, Save, Load };
++
++enum class Result : int {
++    None = 0,       // nothing done yet
++    Pending,        // waiting for a safe moment
++    Saved,
++    Loaded,
++    Empty,          // no state in that slot
++    Incompatible,   // another build of the game, or other game threads alive
++    IoError,
++    Timeout,        // the game never reached a safe moment
++    Unsupported,    // a game thread outside the stack pool, or no idle thread
++};
++
++// Host side (UI thread). dir: the folder of the state files (created);
++// game_id: kept in each file and checked on load.
++void configure(const char* dir, const char* game_id);
++bool request(Op op, int slot);              // false: another request is pending
++Result last_result();
++bool pending();
++bool slot_used(int slot);                   // the slot's file exists
++const char* result_text(Result r);
++
++// Extra host state a game or library keeps outside RDRAM. Chunks with a tag
++// the file has but nobody registered are skipped; a registered chunk missing
++// from the file is loaded with size 0.
++using chunk_save_t = void (*)(std::vector<uint8_t>& out);
++using chunk_load_t = bool (*)(const uint8_t* data, size_t size);
++void register_chunk(uint32_t tag, chunk_save_t save, chunk_load_t load);
++
++// Called by the runtime.
++// A game thread about to wait for an external message (pause_self, the
++// yields, a host's drainer): the snapshot is taken there when every other
++// game thread is parked or held.
++void poll(RDRAM_ARG1);
++// A game thread that spins without waiting (a busy idle loop) calls this in
++// its loop: while a state is being taken or loaded it holds there.
++void hold_point(RDRAM_ARG1);
++bool holding_tasks();                       // RSP tasks are held back meanwhile
++void set_rdram(uint8_t* rdram);
++
++// The game threads' stack pool (threads.cpp).
++UltraThreadContext* alloc_thread_context(PTR(OSThread) owner);
++void free_thread_context(UltraThreadContext* c);
++void run_game_thread(UltraThreadContext* c, void (*fn)(void*), void* arg);
++void park(UltraThreadContext* c);           // replaces running.wait()
++
++} // namespace savestate
++} // namespace ultramodern
++
++#endif
+diff --git a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
+index 80cb879..334055d 100644
+--- a/ultramodern/include/ultramodern/ultramodern.hpp
++++ b/ultramodern/include/ultramodern/ultramodern.hpp
+@@ -30,6 +30,16 @@ struct UltraThreadContext {
+     // the host tick at which it last started running (0: not running).
+     int32_t load_slot = -1;
+     uint32_t load_since = 0;
++    // Save states (savestate.hpp): the stack pool slot (-1: a heap context,
++    // which states refuse), the registers the thread parked with (r4-r11, sp,
++    // lr, d8-d15, fpscr), its interrupt mask then, and whether it is parked.
++    int32_t ss_slot = -1;
++    alignas(8) uint32_t ss_regs[28] = {};
++    uint32_t ss_int_mask = 0;
++    volatile int32_t ss_parked = 0;
++    // How it parked: 0 waiting to be resumed (wait_for_resumed), 1 held at a
++    // hold point (savestate::hold_point), 2 the thread taking the state.
++    volatile int32_t ss_kind = 0;
+ };
+ 
+ namespace ultramodern {
+@@ -149,6 +159,7 @@ void set_preempt_gate(preempt_gate_t* gate);
+ // masked (OS_IM_NONE) the thread is in a critical section and is not
+ // preempted. Returns the previous mask.
+ uint32_t set_int_mask(uint32_t mask);
++uint32_t get_int_mask();
+ 
+ // CPU accounting per game thread: the host ticks each thread has run for and
+ // the times it was woken, for a host's statistics (which of the game's
+diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
+index cfe03cb..90e44b9 100644
+--- a/ultramodern/src/events.cpp
++++ b/ultramodern/src/events.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include "ultramodern/ultra64.h"
+ #include "ultramodern/ultramodern.hpp"
++#include "ultramodern/savestate.hpp"
+ #include "ultramodern/extensions.h"
+ 
+ #include "ultramodern/rsp.hpp"
+@@ -237,8 +238,12 @@ void vi_thread_func() {
+         // Doing this before the VI update is equivalent to updating the screen after the previous frame's scanout finished.
+         events_context.action_queue.enqueue(ScreenUpdateAction{ events_context.vi.regs });
+ 
+-        // Update VI registers and swap VI modes.
+-        events_context.vi.update_vi();
++        // Update VI registers and swap VI modes (under the message mutex, which
++        // a save state takes to copy the VI state).
++        {
++            std::lock_guard lock{ events_context.message_mutex };
++            events_context.vi.update_vi();
++        }
+ 
+         // If the game has started, handle sending VI and AI events.
+         if (ultramodern::is_game_started()) {
+@@ -323,6 +328,16 @@ void ultramodern::renderer::report_list_drawn() {
+ // task thread runs a copy taken then; the marker in its queue stands for the
+ // oldest copy.
+ static std::atomic_bool async_audio = false;
++// Save states: RSP tasks queued or running, graphics lists queued or being
++// drawn, and the tasks held back while a state waits for both to be 0.
++static std::atomic_int32_t sp_inflight = 0;
++static std::atomic_int32_t gfx_inflight = 0;
++struct HeldTask {
++    uint32_t kind;          // 0 graphics, 1 asynchronous audio, 2 other RSP task (by address)
++    uint32_t task_addr;     // kind 2: the OSTask's RDRAM address
++    OSTask task;            // kinds 0, 1: the copy
++};
++static std::vector<HeldTask> held_tasks;
+ static std::atomic_uint32_t audio_submitted = 0;
+ static std::atomic_uint32_t audio_completed = 0;
+ static std::mutex async_audio_mutex;
+@@ -365,6 +380,7 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
+                 ULTRAMODERN_QUICK_EXIT();
+             }
+             ultramodern::flush_audio_buffers(PASS_RDRAM ++audio_completed);
++            sp_inflight--;
+             continue;
+         }
+ 
+@@ -375,6 +391,7 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
+ 
+         // Tell the game that the RSP has completed
+         sp_complete();
++        sp_inflight--;
+     }
+ }
+ 
+@@ -462,6 +479,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+                 [[maybe_unused]] auto renderer_end = std::chrono::high_resolution_clock::now();
+ 
+                 ultramodern::renderer::report_list_drawn();
++                gfx_inflight--;
+                 // TODO hook the parsed event up to the actual parsing point when a callback is added to RT64.
+                 ultramodern::extensions::on_displaylist_parsed(displaylist);
+                 ultramodern::extensions::on_displaylist_completed(displaylist);
+@@ -645,15 +663,60 @@ extern "C" PTR(void) osViGetCurrentFramebuffer() {
+     return events_context.vi.get_cur_state()->framebuffer;
+ }
+ 
++static void start_held_task(RDRAM_ARG const HeldTask& h) {
++    if (h.kind == 0) {
++        gfx_inflight++;
++        events_context.action_queue.enqueue(SpTaskAction{ h.task, std::chrono::high_resolution_clock::now() });
++    }
++    else if (h.kind == 1) {
++        {
++            std::lock_guard lock{ async_audio_mutex };
++            async_audio_copies.push_back(h.task);
++        }
++        audio_submitted++;
++        sp_inflight++;
++        events_context.sp_task_queue.enqueue(async_audio_marker);
++    }
++    else {
++        sp_inflight++;
++        events_context.sp_task_queue.enqueue(TO_PTR(OSTask, (PTR(OSTask))h.task_addr));
++    }
++}
++
+ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+     OSTask* task = TO_PTR(OSTask, task_);
+ 
++    // A save state is waiting for the RSP and RDP to finish: hold the task
++    // back (its completions are sent as usual where they are sent at once).
++    if (ultramodern::savestate::holding_tasks()) {
++        HeldTask h{};
++        if (task->t.type == M_GFXTASK) {
++            h.kind = 0;
++            h.task = *task;
++            held_tasks.push_back(h);
++            sp_complete();
++            return;
++        }
++        if (task->t.type == M_AUDTASK && async_audio) {
++            h.kind = 1;
++            h.task = *task;
++            held_tasks.push_back(h);
++            sp_complete();
++            return;
++        }
++        h.kind = 2;
++        h.task_addr = (uint32_t)task_;
++        held_tasks.push_back(h);
++        return;
++    }
++
+     // Send gfx tasks to the graphics action queue. The RSP's part of the task is reported complete here and now: the
+     // graphics thread used to send that message when it took the list, which is only after the previous list's renderer
+     // work, and with a renderer that takes a list for tens of milliseconds (rt64-3ds on a 3DS) the game's scheduler saw
+     // the RSP busy for most of every frame and held its audio tasks until then. The message is queued like any external
+     // one and reaches the scheduler at its next receive, after it has noted the task as started.
+     if (task->t.type == M_GFXTASK) {
++        gfx_inflight++;
+         events_context.action_queue.enqueue(SpTaskAction{ *task, std::chrono::high_resolution_clock::now() });
+         sp_complete();
+         return;
+@@ -665,11 +728,13 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+             async_audio_copies.push_back(*task);
+         }
+         audio_submitted++;
++        sp_inflight++;
+         sp_complete();
+         events_context.sp_task_queue.enqueue(async_audio_marker);
+         return;
+     }
+     // Set all other tasks as the RSP task
++    sp_inflight++;
+     events_context.sp_task_queue.enqueue(task);
+ }
+ 
+@@ -743,3 +808,105 @@ void ultramodern::join_event_threads() {
+ #endif
+     events_context.sp.task_thread.join();
+ }
++
++// Save states (savestate.cpp).
++bool ultramodern_rsp_idle() {
++    return sp_inflight.load() == 0 && gfx_inflight.load() == 0;
++}
++
++void ultramodern_release_held_tasks(uint8_t* rdram) {
++    std::vector<HeldTask> held;
++    held.swap(held_tasks);
++    for (const HeldTask& h : held) {
++        start_held_task(PASS_RDRAM h);
++    }
++}
++
++namespace {
++struct ViStateSave {
++    uint32_t mode;          // RDRAM address of the OSViMode, 0 none, 1 the dummy mode
++    uint32_t framebuffer, mq, msg, state, control;
++    int32_t retrace_count;
++};
++struct EventsSave {
++    uint32_t version;
++    int32_t cur_state, field;
++    ViStateSave states[2];
++    ultramodern::renderer::ViRegs regs;
++    uint32_t sp_mq, sp_msg, dp_mq, dp_msg, ai_mq, ai_msg, si_mq, si_msg;
++    int32_t dp_frozen, dp_held;
++    uint32_t held_count;
++};
++}
++
++void ultramodern_events_state_save(std::vector<uint8_t>& out) {
++    uint8_t* rdram = events_context.rdram;
++    EventsSave e{};
++    e.version = 1;
++    {
++        std::lock_guard lock{ events_context.message_mutex };
++        e.cur_state = events_context.vi.cur_state;
++        e.field = events_context.vi.field;
++        for (int i = 0; i < 2; i++) {
++            const ViState& v = events_context.vi.states[i];
++            ViStateSave& o = e.states[i];
++            if (v.mode == nullptr) o.mode = 0;
++            else if (v.mode == &dummy_mode) o.mode = 1;
++            else o.mode = 0x80000000u + (uint32_t)((const uint8_t*)v.mode - rdram);
++            o.framebuffer = (uint32_t)v.framebuffer;
++            o.mq = (uint32_t)v.mq;
++            o.msg = (uint32_t)v.msg;
++            o.state = v.state;
++            o.control = v.control;
++            o.retrace_count = v.retrace_count;
++        }
++        e.regs = events_context.vi.regs;
++        e.sp_mq = events_context.sp.mq; e.sp_msg = (uint32_t)events_context.sp.msg;
++        e.dp_mq = events_context.dp.mq; e.dp_msg = (uint32_t)events_context.dp.msg;
++        e.ai_mq = events_context.ai.mq; e.ai_msg = (uint32_t)events_context.ai.msg;
++        e.si_mq = events_context.si.mq; e.si_msg = (uint32_t)events_context.si.msg;
++        e.dp_frozen = dp_frozen ? 1 : 0;
++        e.dp_held = dp_completions_held;
++    }
++    e.held_count = (uint32_t)held_tasks.size();
++    const size_t at = out.size();
++    out.resize(at + sizeof(e) + held_tasks.size() * sizeof(HeldTask));
++    memcpy(out.data() + at, &e, sizeof(e));
++    if (!held_tasks.empty()) memcpy(out.data() + at + sizeof(e), held_tasks.data(), held_tasks.size() * sizeof(HeldTask));
++}
++
++bool ultramodern_events_state_load(const uint8_t* data, size_t size) {
++    uint8_t* rdram = events_context.rdram;
++    EventsSave e{};
++    if (size < sizeof(e)) return false;
++    memcpy(&e, data, sizeof(e));
++    if (e.version != 1 || size != sizeof(e) + e.held_count * sizeof(HeldTask)) return false;
++    {
++        std::lock_guard lock{ events_context.message_mutex };
++        events_context.vi.cur_state = e.cur_state & 1;
++        events_context.vi.field = e.field;
++        for (int i = 0; i < 2; i++) {
++            ViState& v = events_context.vi.states[i];
++            const ViStateSave& o = e.states[i];
++            if (o.mode == 0) v.mode = nullptr;
++            else if (o.mode == 1) v.mode = &dummy_mode;
++            else v.mode = TO_PTR(const OSViMode, (PTR(OSViMode))o.mode);
++            v.framebuffer = (PTR(void))o.framebuffer;
++            v.mq = (PTR(OSMesg))o.mq;
++            v.msg = (OSMesg)o.msg;
++            v.state = o.state;
++            v.control = o.control;
++            v.retrace_count = o.retrace_count;
++        }
++        events_context.vi.regs = e.regs;
++        events_context.sp.mq = e.sp_mq; events_context.sp.msg = (OSMesg)e.sp_msg;
++        events_context.dp.mq = e.dp_mq; events_context.dp.msg = (OSMesg)e.dp_msg;
++        events_context.ai.mq = e.ai_mq; events_context.ai.msg = (OSMesg)e.ai_msg;
++        events_context.si.mq = e.si_mq; events_context.si.msg = (OSMesg)e.si_msg;
++        dp_frozen = e.dp_frozen != 0;
++        dp_completions_held = e.dp_held;
++    }
++    held_tasks.resize(e.held_count);
++    if (e.held_count != 0) memcpy(held_tasks.data(), data + sizeof(e), e.held_count * sizeof(HeldTask));
++    return true;
++}
+diff --git a/ultramodern/src/mesgqueue.cpp b/ultramodern/src/mesgqueue.cpp
+index 10dc8a7..546cf70 100644
+--- a/ultramodern/src/mesgqueue.cpp
++++ b/ultramodern/src/mesgqueue.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "ultramodern/ultra64.h"
+ #include "ultramodern/ultramodern.hpp"
++#include "ultramodern/savestate.hpp"
+ 
+ struct QueuedMessage {
+     PTR(OSMesgQueue) mq;
+@@ -87,6 +88,21 @@ void dequeue_external_messages(RDRAM_ARG1) {
+ constexpr uint32_t kIntMaskAll = 0x003FFF01u;
+ thread_local uint32_t int_mask = kIntMaskAll;
+ 
++uint32_t ultramodern::get_int_mask() {
++    return int_mask;
++}
++
++// Save states: how many external messages wait, and dropping them (a loaded
++// state's timeline never sent them).
++size_t ultramodern_external_messages_queued() {
++    return external_messages.size_approx();
++}
++
++void ultramodern_external_messages_clear() {
++    QueuedMessage m;
++    while (external_messages.try_dequeue(m)) {}
++}
++
+ uint32_t ultramodern::set_int_mask(uint32_t mask) {
+     uint32_t old = int_mask;
+     int_mask = mask;
+@@ -107,6 +123,9 @@ extern "C" void ultramodern_preempt(uint8_t* rdram) {
+ }
+ 
+ void ultramodern::wait_for_external_message(RDRAM_ARG1) {
++    // A game thread waiting here leaves the others waiting too: a save
++    // state's moment (savestate.hpp).
++    ultramodern::savestate::poll(PASS_RDRAM1);
+     QueuedMessage to_send;
+     DBG_COUNT(5);
+     external_messages.wait_dequeue(to_send);
+@@ -117,6 +136,7 @@ void ultramodern::wait_for_external_message(RDRAM_ARG1) {
+ }
+ 
+ void ultramodern::wait_for_external_message_timed(RDRAM_ARG u32 millis) {
++    ultramodern::savestate::poll(PASS_RDRAM1);
+     QueuedMessage to_send;
+     if (external_messages.wait_dequeue_timed(to_send, std::chrono::milliseconds{millis})) {
+         if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false) && to_send.requeue_if_blocked) {
+diff --git a/ultramodern/src/savestate.cpp b/ultramodern/src/savestate.cpp
+new file mode 100644
+index 0000000..504a0d5
+--- /dev/null
++++ b/ultramodern/src/savestate.cpp
+@@ -0,0 +1,727 @@
++// Save states: see ultramodern/savestate.hpp for the design.
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <mutex>
++#include <new>
++#include <string>
++#include <vector>
++#include <sys/stat.h>
++
++#include "ultramodern/ultramodern.hpp"
++#include "ultramodern/savestate.hpp"
++
++// events.cpp, timer.cpp, mesgqueue.cpp
++bool ultramodern_rsp_idle();
++void ultramodern_release_held_tasks(uint8_t* rdram);
++void ultramodern_events_state_save(std::vector<uint8_t>& out);
++bool ultramodern_events_state_load(const uint8_t* data, size_t size);
++void ultramodern_timers_state_save(std::vector<uint8_t>& out);
++bool ultramodern_timers_state_load(const uint8_t* data, size_t size);
++size_t ultramodern_external_messages_queued();
++size_t ultramodern_mem_size();
++void ultramodern_external_messages_clear();
++
++#if defined(__3DS__) && defined(__arm__)
++#define UM_SAVESTATES 1
++#endif
++
++namespace {
++
++using ultramodern::savestate::Op;
++using ultramodern::savestate::Result;
++
++#ifndef UM_SAVESTATE_POOL_SLOTS
++#define UM_SAVESTATE_POOL_SLOTS 12
++#endif
++#ifndef UM_SAVESTATE_STACK_KB
++#define UM_SAVESTATE_STACK_KB 128
++#endif
++constexpr int kPoolSlots = UM_SAVESTATE_POOL_SLOTS;
++constexpr size_t kStackSize = (size_t)UM_SAVESTATE_STACK_KB * 1024;
++constexpr size_t kParkSize = 8 * 1024;
++constexpr size_t kServiceStackSize = 96 * 1024;
++constexpr size_t kPage = 4096;
++// Below a parked thread's saved stack pointer, this much is copied too (a
++// margin; nothing there is live).
++constexpr uint32_t kStackMargin = 64;
++
++// Saved registers, as us_ctx_save lays them out: r4-r11, sp, lr (10 words),
++// d8-d15 (16 words), fpscr.
++constexpr int kRegSp = 8;
++
++struct alignas(8) PoolSlot {
++    uint8_t stack[kStackSize];
++    uint8_t park[kParkSize];
++    alignas(8) uint8_t ctx_mem[sizeof(UltraThreadContext)];
++};
++
++struct SlotState {
++    bool ctx_busy;          // a context lives in the slot
++    bool stack_busy;        // a host thread runs on (or is about to run on) the stack
++    PTR(OSThread) owner;
++    PTR(OSThread) last_owner;
++};
++
++}
++
++#ifdef UM_SAVESTATES
++extern "C" {
++int us_ctx_save(uint32_t* regs) __attribute__((returns_twice));
++[[noreturn]] void us_ctx_restore(uint32_t* regs, int val);
++void us_run_on_stack(void* top, void (*fn)(void*), void* arg);
++[[noreturn]] void us_jump_to_stack(void* top, void (*fn)(void*), void* arg);
++}
++
++asm(R"(
++    .section .text.us_savestate_asm, "ax", %progbits
++    .arm
++    .syntax unified
++    .fpu vfpv2
++    .align 2
++
++    .global us_ctx_save
++    .type us_ctx_save, %function
++us_ctx_save:
++    stmia r0, {r4-r11}
++    str sp, [r0, #32]
++    str lr, [r0, #36]
++    add r1, r0, #40
++    vstmia r1, {d8-d15}
++    vmrs r2, fpscr
++    str r2, [r0, #104]
++    mov r0, #0
++    bx lr
++    .size us_ctx_save, . - us_ctx_save
++
++    .global us_ctx_restore
++    .type us_ctx_restore, %function
++us_ctx_restore:
++    add r2, r0, #40
++    vldmia r2, {d8-d15}
++    ldr r2, [r0, #104]
++    vmsr fpscr, r2
++    ldmia r0, {r4-r11}
++    ldr sp, [r0, #32]
++    ldr lr, [r0, #36]
++    movs r0, r1
++    moveq r0, #1
++    bx lr
++    .size us_ctx_restore, . - us_ctx_restore
++
++    @ r0: the new stack's top (8-aligned), r1: fn, r2: its argument. The
++    @ caller's stack pointer is kept at top-8, outside what a state holds, and
++    @ every callee-saved register on the caller's stack: after a state was
++    @ loaded the frames below return with the state's register values.
++    .global us_run_on_stack
++    .type us_run_on_stack, %function
++us_run_on_stack:
++    push {r4-r11, lr}
++    sub sp, sp, #4
++    vpush {d8-d15}
++    str sp, [r0, #-8]
++    sub sp, r0, #8
++    mov r0, r2
++    blx r1
++    ldr sp, [sp]
++    vpop {d8-d15}
++    add sp, sp, #4
++    pop {r4-r11, pc}
++    .size us_run_on_stack, . - us_run_on_stack
++
++    .global us_jump_to_stack
++    .type us_jump_to_stack, %function
++us_jump_to_stack:
++    mov sp, r0
++    mov r0, r2
++    blx r1
++1:  b 1b
++    .size us_jump_to_stack, . - us_jump_to_stack
++
++    .text
++)");
++
++extern "C" char __start__[];
++extern "C" char __tdata_align[];
++#endif
++
++namespace {
++
++#ifdef UM_SAVESTATES
++PoolSlot g_pool[kPoolSlots];
++alignas(8) uint8_t g_service_stack[kServiceStackSize];
++#endif
++SlotState g_slots[kPoolSlots];
++std::mutex g_pool_mutex;
++std::atomic<int> g_heap_threads{0};
++
++uint8_t* g_rdram = nullptr;
++std::string g_dir;
++char g_game_id[32] = "";
++
++std::atomic<int> g_req_op{0};
++std::atomic<int> g_req_slot{0};
++std::atomic<int> g_result{0};
++bool g_holding = false;                 // the idle thread's (and submit_rsp_task's, both game threads)
++std::chrono::steady_clock::time_point g_req_start;
++int g_retries = 0;
++
++// The service's own (static, so a loaded state leaves them be).
++int g_service_op = 0;
++int g_service_slot = 0;
++Result g_service_result = Result::None;
++bool g_service_retry = false;
++
++struct Chunk {
++    uint32_t tag;
++    ultramodern::savestate::chunk_save_t save;
++    ultramodern::savestate::chunk_load_t load;
++};
++std::vector<Chunk>& chunks() {
++    static std::vector<Chunk> c{
++        { 0x45564E54u /* EVNT */, ultramodern_events_state_save, ultramodern_events_state_load },
++        { 0x54494D52u /* TIMR */, ultramodern_timers_state_save, ultramodern_timers_state_load },
++    };
++    return c;
++}
++
++constexpr char kMagic[8] = { 'N', '6', '4', 'S', 'T', 'A', 'T', 'E' };
++constexpr char kTrailer[8] = { 'E', 'N', 'D', 'S', 'T', 'A', 'T', 'E' };
++constexpr uint32_t kVersion = 1;
++
++struct FileHeader {
++    char magic[8];
++    uint32_t version;
++    uint32_t header_size;
++    char game_id[32];
++    uint32_t code_hash;
++    uint32_t rdram_base;
++    uint32_t mem_size;
++    uint32_t pool_base;
++    uint32_t pool_slots;
++    uint32_t stack_size;
++    uint32_t idle_slot;
++    uint32_t thread_count;
++    uint32_t chunk_count;
++    uint32_t page_count;
++    uint64_t saved_at;
++    uint32_t reserved[8];
++};
++
++struct ThreadRec {
++    uint32_t slot;
++    uint32_t owner;
++    uint32_t regs[28];
++    uint32_t int_mask;
++    uint32_t kind;          // UltraThreadContext::ss_kind
++    uint32_t lo, hi;        // the stack bytes [lo, hi) follow, by address
++};
++
++uint32_t code_hash() {
++#ifdef UM_SAVESTATES
++    static uint32_t h = 0;
++    if (h != 0) return h;
++    uint32_t x = 2166136261u;
++    const uint32_t* p = reinterpret_cast<const uint32_t*>(__start__);
++    const uint32_t* e = reinterpret_cast<const uint32_t*>(__tdata_align);
++    x = (x ^ (uint32_t)(e - p)) * 16777619u;
++    for (; p < e; p += 8) x = (x ^ *p) * 16777619u;
++    h = x == 0 ? 1 : x;
++    return h;
++#else
++    return 1;
++#endif
++}
++
++std::string slot_path(int slot, bool part) {
++    char name[32];
++    snprintf(name, sizeof(name), "/slot%d.state%s", slot, part ? ".part" : "");
++    return g_dir + name;
++}
++
++void make_dirs(const std::string& path) {
++    for (size_t i = 1; i <= path.size(); i++) {
++        if (i == path.size() || path[i] == '/') {
++            std::string sub = path.substr(0, i);
++            if (!sub.empty() && sub.back() != ':') mkdir(sub.c_str(), 0777);
++        }
++    }
++}
++
++#ifdef UM_SAVESTATES
++inline uint8_t* stack_top(int slot) { return g_pool[slot].stack + kStackSize; }
++inline uint8_t* stack_base(int slot) { return g_pool[slot].stack; }
++inline uint8_t* park_top(int slot) { return g_pool[slot].park + kParkSize; }
++
++UltraThreadContext* slot_ctx(int slot) { return reinterpret_cast<UltraThreadContext*>(g_pool[slot].ctx_mem); }
++
++void park_body(void* p) {
++    UltraThreadContext* c = static_cast<UltraThreadContext*>(p);
++    c->running.wait();
++    __atomic_store_n(&c->ss_parked, 0, __ATOMIC_SEQ_CST);
++    us_ctx_restore(c->ss_regs, 1);
++}
++
++extern "C" void svcSleepThread(long long ns);
++
++void hold_body(void* p) {
++    UltraThreadContext* c = static_cast<UltraThreadContext*>(p);
++    // Until the request is done (or, should no thread ever take it, a while).
++    for (int i = 0; i < 8000 && g_req_op.load() != 0; i++) svcSleepThread(1000000LL);
++    // A loaded state may have had this thread waiting to be resumed.
++    if (c->ss_kind == 0) c->running.wait();
++    __atomic_store_n(&c->ss_parked, 0, __ATOMIC_SEQ_CST);
++    us_ctx_restore(c->ss_regs, 1);
++}
++
++// The stack range a parked thread's state holds.
++void stack_range(int slot, uint32_t sp, uint32_t* lo, uint32_t* hi) {
++    uint32_t base = (uint32_t)(uintptr_t)stack_base(slot);
++    uint32_t top = (uint32_t)(uintptr_t)stack_top(slot) - 8;
++    uint32_t l = sp > kStackMargin ? sp - kStackMargin : 0;
++    if (l < base) l = base;
++    if (l > top) l = top;
++    *lo = l;
++    *hi = top;
++}
++
++bool write_all(FILE* f, const void* p, size_t n) { return n == 0 || fwrite(p, 1, n, f) == n; }
++bool read_all(FILE* f, void* p, size_t n) { return n == 0 || fread(p, 1, n, f) == n; }
++
++Result do_save(UltraThreadContext* self) {
++    // The timers first: one that fires before the copy has its message
++    // queued, which the check after sees.
++    std::vector<std::vector<uint8_t>> data(chunks().size());
++    for (size_t i = 0; i < chunks().size(); i++) {
++        chunks()[i].save(data[i]);
++    }
++    if (ultramodern_external_messages_queued() != 0 || !ultramodern_rsp_idle()) {
++        g_service_retry = true;
++        return Result::Pending;
++    }
++
++    std::vector<ThreadRec> threads;
++    for (int i = 0; i < kPoolSlots; i++) {
++        if (!g_slots[i].ctx_busy) continue;
++        UltraThreadContext* c = slot_ctx(i);
++        ThreadRec r{};
++        r.slot = (uint32_t)i;
++        r.owner = (uint32_t)g_slots[i].owner;
++        memcpy(r.regs, c->ss_regs, sizeof(r.regs));
++        r.int_mask = c->ss_int_mask;
++        r.kind = (uint32_t)c->ss_kind;
++        stack_range(i, c->ss_regs[kRegSp], &r.lo, &r.hi);
++        threads.push_back(r);
++    }
++
++    const size_t pages = ultramodern_mem_size() / kPage;
++    std::vector<uint8_t> bitmap((pages + 7) / 8, 0);
++    uint32_t used_pages = 0;
++    for (size_t p = 0; p < pages; p++) {
++        const uint32_t* w = reinterpret_cast<const uint32_t*>(g_rdram + p * kPage);
++        for (size_t k = 0; k < kPage / 4; k++) {
++            if (w[k] != 0) { bitmap[p / 8] |= (uint8_t)(1u << (p & 7)); used_pages++; break; }
++        }
++    }
++
++    FileHeader h{};
++    memcpy(h.magic, kMagic, 8);
++    h.version = kVersion;
++    h.header_size = sizeof(FileHeader);
++    snprintf(h.game_id, sizeof(h.game_id), "%s", g_game_id);
++    h.code_hash = code_hash();
++    h.rdram_base = (uint32_t)(uintptr_t)g_rdram;
++    h.mem_size = (uint32_t)ultramodern_mem_size();
++    h.pool_base = (uint32_t)(uintptr_t)g_pool;
++    h.pool_slots = kPoolSlots;
++    h.stack_size = kStackSize;
++    h.idle_slot = (uint32_t)self->ss_slot;
++    h.thread_count = (uint32_t)threads.size();
++    h.chunk_count = (uint32_t)chunks().size();
++    h.page_count = used_pages;
++    h.saved_at = (uint64_t)time(nullptr);
++
++    make_dirs(g_dir);
++    const std::string part = slot_path(g_service_slot, true);
++    FILE* f = fopen(part.c_str(), "wb");
++    if (f == nullptr) {
++        fprintf(stderr, "savestate: cannot write %s (%s)\n", part.c_str(), strerror(errno));
++        return Result::IoError;
++    }
++    static char buf[128 * 1024];
++    setvbuf(f, buf, _IOFBF, sizeof(buf));
++    bool ok = write_all(f, &h, sizeof(h)) && write_all(f, threads.data(), threads.size() * sizeof(ThreadRec));
++    for (size_t i = 0; ok && i < chunks().size(); i++) {
++        const uint32_t hdr[2] = { chunks()[i].tag, (uint32_t)data[i].size() };
++        ok = write_all(f, hdr, sizeof(hdr)) && write_all(f, data[i].data(), data[i].size());
++    }
++    for (size_t t = 0; ok && t < threads.size(); t++) {
++        ok = write_all(f, (const void*)(uintptr_t)threads[t].lo, threads[t].hi - threads[t].lo);
++    }
++    ok = ok && write_all(f, bitmap.data(), bitmap.size());
++    for (size_t p = 0; ok && p < pages; p++) {
++        if (bitmap[p / 8] & (1u << (p & 7))) ok = write_all(f, g_rdram + p * kPage, kPage);
++    }
++    ok = ok && write_all(f, kTrailer, 8);
++    if (fclose(f) != 0) ok = false;
++    if (!ok) {
++        fprintf(stderr, "savestate: writing %s failed (%s)\n", part.c_str(), strerror(errno));
++        remove(part.c_str());
++        return Result::IoError;
++    }
++    const std::string final_path = slot_path(g_service_slot, false);
++    remove(final_path.c_str());
++    if (rename(part.c_str(), final_path.c_str()) != 0) {
++        fprintf(stderr, "savestate: rename to %s failed (%s)\n", final_path.c_str(), strerror(errno));
++        return Result::IoError;
++    }
++    fprintf(stderr, "savestate: saved slot %d: %u threads, %u of %u RDRAM pages\n", g_service_slot,
++            (unsigned)threads.size(), (unsigned)used_pages, (unsigned)pages);
++    return Result::Saved;
++}
++
++Result do_load(UltraThreadContext* self) {
++    const std::string path = slot_path(g_service_slot, false);
++    FILE* f = fopen(path.c_str(), "rb");
++    if (f == nullptr) return Result::Empty;
++    static char buf[128 * 1024];
++    setvbuf(f, buf, _IOFBF, sizeof(buf));
++    auto fail = [&](Result r, const char* why) {
++        fprintf(stderr, "savestate: slot %d not loaded: %s\n", g_service_slot, why);
++        fclose(f);
++        return r;
++    };
++
++    // Everything is checked before anything changes.
++    FileHeader h{};
++    if (!read_all(f, &h, sizeof(h)) || memcmp(h.magic, kMagic, 8) != 0 || h.version != kVersion || h.header_size != sizeof(h)) {
++        return fail(Result::Incompatible, "not a state file of this version");
++    }
++    if (strncmp(h.game_id, g_game_id, sizeof(h.game_id)) != 0) return fail(Result::Incompatible, "another game's");
++    if (h.code_hash != code_hash() || h.rdram_base != (uint32_t)(uintptr_t)g_rdram || h.mem_size != ultramodern_mem_size() ||
++        h.pool_base != (uint32_t)(uintptr_t)g_pool || h.pool_slots != (uint32_t)kPoolSlots || h.stack_size != kStackSize) {
++        return fail(Result::Incompatible, "another build of the game");
++    }
++    if (h.idle_slot != (uint32_t)self->ss_slot) return fail(Result::Incompatible, "another idle thread");
++    if (h.thread_count > (uint32_t)kPoolSlots) return fail(Result::Incompatible, "bad thread count");
++    // (kinds are checked below: the state's taker must be this thread)
++    std::vector<ThreadRec> threads(h.thread_count);
++    if (!read_all(f, threads.data(), threads.size() * sizeof(ThreadRec))) return fail(Result::IoError, "short file");
++
++    int live = 0;
++    for (int i = 0; i < kPoolSlots; i++) if (g_slots[i].ctx_busy) live++;
++    if (live != (int)threads.size()) return fail(Result::Incompatible, "other game threads alive");
++    for (const ThreadRec& r : threads) {
++        if (r.slot >= (uint32_t)kPoolSlots || !g_slots[r.slot].ctx_busy || (uint32_t)g_slots[r.slot].owner != r.owner) {
++            return fail(Result::Incompatible, "other game threads alive");
++        }
++        if ((r.slot == h.idle_slot) != (r.kind == 2) || r.kind > 2) return fail(Result::Incompatible, "bad thread kinds");
++        uint32_t lo, hi;
++        stack_range(r.slot, r.regs[kRegSp], &lo, &hi);
++        if (lo != r.lo || hi != r.hi) return fail(Result::Incompatible, "bad stack range");
++    }
++
++    std::vector<std::vector<uint8_t>> data(h.chunk_count);
++    std::vector<uint32_t> tags(h.chunk_count);
++    for (uint32_t i = 0; i < h.chunk_count; i++) {
++        uint32_t hdr[2];
++        if (!read_all(f, hdr, sizeof(hdr)) || hdr[1] > 16u * 1024 * 1024) return fail(Result::IoError, "bad chunk");
++        tags[i] = hdr[0];
++        data[i].resize(hdr[1]);
++        if (!read_all(f, data[i].data(), hdr[1])) return fail(Result::IoError, "short file");
++    }
++
++    // The file's length must match before the first write.
++    const long body = ftell(f);
++    size_t stack_bytes = 0;
++    for (const ThreadRec& r : threads) stack_bytes += r.hi - r.lo;
++    const size_t pages = h.mem_size / kPage;
++    const size_t expect = (size_t)body + stack_bytes + (pages + 7) / 8 + (size_t)h.page_count * kPage + 8;
++    char trailer[8];
++    if (fseek(f, 0, SEEK_END) != 0 || (size_t)ftell(f) != expect || fseek(f, -8, SEEK_END) != 0 ||
++        !read_all(f, trailer, 8) || memcmp(trailer, kTrailer, 8) != 0 || fseek(f, body, SEEK_SET) != 0) {
++        return fail(Result::IoError, "truncated file");
++    }
++
++    // From here the game is changed.
++    bool ok = true;
++    for (const ThreadRec& r : threads) {
++        ok = ok && read_all(f, (void*)(uintptr_t)r.lo, r.hi - r.lo);
++    }
++    std::vector<uint8_t> bitmap((pages + 7) / 8);
++    ok = ok && read_all(f, bitmap.data(), bitmap.size());
++    for (size_t p = 0; ok && p < pages; p++) {
++        if (bitmap[p / 8] & (1u << (p & 7))) ok = read_all(f, g_rdram + p * kPage, kPage);
++        else memset(g_rdram + p * kPage, 0, kPage);
++    }
++    fclose(f);
++    if (!ok) {
++        fprintf(stderr, "savestate: slot %d: read error while loading; the game is likely broken now\n", g_service_slot);
++        return Result::IoError;
++    }
++    for (const ThreadRec& r : threads) {
++        UltraThreadContext* c = slot_ctx(r.slot);
++        const int32_t now_kind = c->ss_kind;
++        memcpy(c->ss_regs, r.regs, sizeof(r.regs));
++        c->ss_int_mask = r.int_mask;
++        c->ss_kind = (int32_t)r.kind;
++        // Waiting to be resumed now, held in the state: it goes on at once
++        // (its park stack wakes and jumps to the state's registers). Held now
++        // and waiting in the state: the hold sees the kind and waits.
++        if (now_kind == 0 && r.kind == 1) c->running.signal();
++    }
++    ultramodern_external_messages_clear();
++    for (const Chunk& c : chunks()) {
++        const uint8_t* d = nullptr;
++        size_t n = 0;
++        for (uint32_t i = 0; i < h.chunk_count; i++) {
++            if (tags[i] == c.tag) { d = data[i].data(); n = data[i].size(); break; }
++        }
++        if (!c.load(d, n)) {
++            fprintf(stderr, "savestate: slot %d: chunk %08lx did not load\n", g_service_slot, (unsigned long)c.tag);
++        }
++    }
++    fprintf(stderr, "savestate: loaded slot %d (%u threads)\n", g_service_slot, (unsigned)threads.size());
++    return Result::Loaded;
++}
++
++void service_body(void* p) {
++    UltraThreadContext* self = static_cast<UltraThreadContext*>(p);
++    g_service_retry = false;
++    if (g_service_op == (int)Op::Save) g_service_result = do_save(self);
++    else g_service_result = do_load(self);
++    // After a load the idle thread's registers are the state's.
++    us_ctx_restore(self->ss_regs, 1);
++}
++
++// Every game thread but `self` parked, and none half started or ending.
++bool threads_quiet(UltraThreadContext* self) {
++    std::lock_guard lock{ g_pool_mutex };
++    for (int i = 0; i < kPoolSlots; i++) {
++        const SlotState& s = g_slots[i];
++        if (!s.ctx_busy) {
++            if (s.stack_busy) return false;
++            continue;
++        }
++        UltraThreadContext* c = slot_ctx(i);
++        if (c == self) continue;
++        if (!__atomic_load_n(&c->ss_parked, __ATOMIC_SEQ_CST)) return false;
++    }
++    return true;
++}
++#endif
++
++void finish(Result r) {
++    if (g_holding) {
++        g_holding = false;
++        ultramodern_release_held_tasks(g_rdram);
++    }
++    g_retries = 0;
++    g_result.store((int)r);
++    g_req_op.store(0);
++}
++
++} // namespace
++
++// The recomp's RDRAM size (librecomp knows it; ultramodern does not).
++size_t ultramodern_mem_size_value = 0;
++size_t ultramodern_mem_size() { return ultramodern_mem_size_value; }
++
++namespace ultramodern::savestate {
++
++void configure(const char* dir, const char* game_id) {
++    g_dir = dir != nullptr ? dir : "";
++    while (!g_dir.empty() && g_dir.back() == '/') g_dir.pop_back();
++    snprintf(g_game_id, sizeof(g_game_id), "%s", game_id != nullptr ? game_id : "");
++}
++
++bool request(Op op, int slot) {
++#ifdef UM_SAVESTATES
++    if (g_dir.empty() || g_req_op.load() != 0) return false;
++    g_result.store((int)Result::Pending);
++    g_req_slot.store(slot);
++    g_req_op.store((int)op);
++    return true;
++#else
++    (void)op; (void)slot;
++    g_result.store((int)Result::Unsupported);
++    return false;
++#endif
++}
++
++Result last_result() { return (Result)g_result.load(); }
++bool pending() { return g_req_op.load() != 0; }
++
++bool slot_used(int slot) {
++    if (g_dir.empty()) return false;
++    struct stat st;
++    return stat(slot_path(slot, false).c_str(), &st) == 0;
++}
++
++const char* result_text(Result r) {
++    switch (r) {
++        case Result::None: return "";
++        case Result::Pending: return "Working...";
++        case Result::Saved: return "State saved.";
++        case Result::Loaded: return "State loaded.";
++        case Result::Empty: return "That slot is empty.";
++        case Result::Incompatible: return "State is from another version.";
++        case Result::IoError: return "SD card error.";
++        case Result::Timeout: return "Game busy, try again.";
++        case Result::Unsupported: return "Not possible in this game.";
++    }
++    return "";
++}
++
++void register_chunk(uint32_t tag, chunk_save_t save, chunk_load_t load) {
++    for (Chunk& c : chunks()) {
++        if (c.tag == tag) { c.save = save; c.load = load; return; }
++    }
++    chunks().push_back(Chunk{ tag, save, load });
++}
++
++void set_rdram(uint8_t* rdram) { g_rdram = rdram; }
++
++bool holding_tasks() { return g_holding; }
++
++void poll(RDRAM_ARG1) {
++#ifdef UM_SAVESTATES
++    const int op = g_req_op.load();
++    if (op == 0 || !ultramodern::is_game_thread() || ultramodern::this_thread() == NULLPTR) return;
++    if (!g_holding) {
++        g_holding = true;
++        g_req_start = std::chrono::steady_clock::now();
++    }
++    if (std::chrono::steady_clock::now() - g_req_start > std::chrono::seconds(5)) {
++        fprintf(stderr, "savestate: no safe moment in 5 s (rsp idle %d, messages %u, retries %d)\n", ultramodern_rsp_idle() ? 1 : 0,
++                (unsigned)ultramodern_external_messages_queued(), g_retries);
++        finish(Result::Timeout);
++        return;
++    }
++    UltraThreadContext* self = TO_PTR(OSThread, ultramodern::this_thread())->context;
++    if (self == nullptr || self->ss_slot < 0 || g_heap_threads.load() != 0) {
++        finish(Result::Unsupported);
++        return;
++    }
++    if (!ultramodern_rsp_idle() || ultramodern_external_messages_queued() != 0 || !threads_quiet(self)) {
++        return;
++    }
++    g_service_op = op;
++    g_service_slot = g_req_slot.load();
++    g_service_result = Result::None;
++    self->ss_int_mask = ultramodern::get_int_mask();
++    self->ss_kind = 2;
++    if (us_ctx_save(self->ss_regs) == 0) {
++        us_jump_to_stack(g_service_stack + kServiceStackSize, service_body, self);
++    }
++    // Back on the idle thread: the same session's after a save (or a failed
++    // load), the state's after a load.
++    ultramodern::set_int_mask(TO_PTR(OSThread, ultramodern::this_thread())->context->ss_int_mask);
++    if (g_service_retry) {
++        g_retries++;
++        return;
++    }
++    finish(g_service_result);
++#else
++    (void)rdram;
++#endif
++}
++
++void hold_point(RDRAM_ARG1) {
++#ifdef UM_SAVESTATES
++    if (g_req_op.load() == 0 || !ultramodern::is_game_thread() || ultramodern::this_thread() == NULLPTR) return;
++    UltraThreadContext* c = TO_PTR(OSThread, ultramodern::this_thread())->context;
++    if (c == nullptr || c->ss_slot < 0) return;
++    c->ss_int_mask = ultramodern::get_int_mask();
++    c->ss_kind = 1;
++    if (us_ctx_save(c->ss_regs) == 0) {
++        __atomic_store_n(&c->ss_parked, 1, __ATOMIC_SEQ_CST);
++        us_jump_to_stack(park_top(c->ss_slot), hold_body, c);
++    }
++    ultramodern::set_int_mask(TO_PTR(OSThread, ultramodern::this_thread())->context->ss_int_mask);
++#else
++    (void)rdram;
++#endif
++}
++
++UltraThreadContext* alloc_thread_context(PTR(OSThread) owner) {
++#ifdef UM_SAVESTATES
++    {
++        std::lock_guard lock{ g_pool_mutex };
++        int pick = -1;
++        for (int i = 0; i < kPoolSlots; i++) {
++            const SlotState& s = g_slots[i];
++            if (s.ctx_busy || s.stack_busy) continue;
++            if (s.last_owner == owner) { pick = i; break; }
++            if (pick < 0 && s.last_owner == NULLPTR) pick = i;
++        }
++        if (pick < 0) {
++            for (int i = 0; i < kPoolSlots; i++) {
++                if (!g_slots[i].ctx_busy && !g_slots[i].stack_busy) { pick = i; break; }
++            }
++        }
++        if (pick >= 0) {
++            SlotState& s = g_slots[pick];
++            s.ctx_busy = true;
++            s.stack_busy = true;
++            s.owner = owner;
++            s.last_owner = owner;
++            UltraThreadContext* c = new (g_pool[pick].ctx_mem) UltraThreadContext{};
++            c->ss_slot = pick;
++            return c;
++        }
++    }
++    fprintf(stderr, "savestate: the stack pool is full (%d threads): a thread on the heap, no save states\n", kPoolSlots);
++#endif
++    g_heap_threads++;
++    return new UltraThreadContext{};
++}
++
++void free_thread_context(UltraThreadContext* c) {
++    if (c->ss_slot < 0) {
++        delete c;
++        g_heap_threads--;
++        return;
++    }
++#ifdef UM_SAVESTATES
++    const int slot = c->ss_slot;
++    c->~UltraThreadContext();
++    std::lock_guard lock{ g_pool_mutex };
++    g_slots[slot].ctx_busy = false;
++    g_slots[slot].owner = NULLPTR;
++#endif
++}
++
++void run_game_thread(UltraThreadContext* c, void (*fn)(void*), void* arg) {
++#ifdef UM_SAVESTATES
++    if (c->ss_slot >= 0) {
++        const int slot = c->ss_slot;
++        us_run_on_stack(stack_top(slot), fn, arg);
++        std::lock_guard lock{ g_pool_mutex };
++        g_slots[slot].stack_busy = false;
++        return;
++    }
++#endif
++    fn(arg);
++}
++
++__attribute__((noinline)) void park(UltraThreadContext* c) {
++#ifdef UM_SAVESTATES
++    if (c->ss_slot >= 0) {
++        c->ss_int_mask = ultramodern::get_int_mask();
++        c->ss_kind = 0;
++        if (us_ctx_save(c->ss_regs) == 0) {
++            __atomic_store_n(&c->ss_parked, 1, __ATOMIC_SEQ_CST);
++            us_jump_to_stack(park_top(c->ss_slot), park_body, c);
++        }
++        ultramodern::set_int_mask(c->ss_int_mask);
++        return;
++    }
++#endif
++    c->running.wait();
++}
++
++} // namespace ultramodern::savestate
+diff --git a/ultramodern/src/scheduling.cpp b/ultramodern/src/scheduling.cpp
+index a22f747..d3462ca 100644
+--- a/ultramodern/src/scheduling.cpp
++++ b/ultramodern/src/scheduling.cpp
+@@ -1,4 +1,5 @@
+ #include "ultramodern/ultramodern.hpp"
++#include "ultramodern/savestate.hpp"
+ 
+ void ultramodern::schedule_running_thread(RDRAM_ARG PTR(OSThread) t_) {
+     debug_printf("[Scheduling] Adding thread %d to the running queue\n", TO_PTR(OSThread, t_)->id);
+diff --git a/ultramodern/src/threads.cpp b/ultramodern/src/threads.cpp
+index 7e194b0..7984edd 100644
+--- a/ultramodern/src/threads.cpp
++++ b/ultramodern/src/threads.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "ultramodern/ultra64.h"
+ #include "ultramodern/ultramodern.hpp"
++#include "ultramodern/savestate.hpp"
+ 
+ #include <cstddef>
+ // The host's pointer in a game's OSThread stays clear of the words libultra
+@@ -259,7 +260,7 @@ void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
+     const char* const trace_func = recomp3ds_trace_func;
+ #endif
+     load_stop(thread_context);
+-    thread_context->running.wait();
++    ultramodern::savestate::park(thread_context);
+     ultramodern_dbg_counts[2] = ultramodern_dbg_counts[2] + 1;
+     load_start(thread_context);
+ #ifdef __3DS__
+@@ -387,11 +388,18 @@ extern "C" void osCreateThread(RDRAM_ARG PTR(OSThread) t_, OSId id, PTR(thread_f
+ 
+     // Spawn a new thread, which will immediately pause itself and wait until it's been started.
+     // Pass the context as an argument to the thread function to ensure that it can't get cleared before the thread captures its value.
+-    UltraThreadContext* context = new UltraThreadContext{};
++    // From the save states' stack pool when it has room (savestate.hpp): the
++    // thread then runs on a pool stack, at the same addresses every session.
++    UltraThreadContext* context = ultramodern::savestate::alloc_thread_context(t_);
+     t->context = context;
+     context->load_slot = load_slot_alloc(t_);
+     context->host_thread = ultramodern::HostThread{ultramodern::HostThreadKind::Game, [=]() {
+-        _thread_func(PASS_RDRAM t_, entrypoint, arg, context);
++        struct Args { uint8_t* rdram; PTR(OSThread) t; PTR(thread_func_t) entry; PTR(void) arg; UltraThreadContext* c; };
++        Args a{ PASS_RDRAM t_, entrypoint, arg, context };
++        ultramodern::savestate::run_game_thread(context, [](void* p) {
++            Args* a = static_cast<Args*>(p);
++            _thread_func(a->rdram, a->t, a->entry, a->arg, a->c);
++        }, &a);
+     }};
+ 
+     // Wait until the thread is initialized to indicate that it's ready to be started.
+@@ -486,7 +494,7 @@ void thread_cleaner_func() {
+ 
+             to_delete->host_thread.join();
+             load_slot_free(to_delete->load_slot);
+-            delete to_delete;
++            ultramodern::savestate::free_thread_context(to_delete);
+         }
+     }
+ }
+diff --git a/ultramodern/src/timer.cpp b/ultramodern/src/timer.cpp
+index 73a4275..cb63cf6 100644
+--- a/ultramodern/src/timer.cpp
++++ b/ultramodern/src/timer.cpp
+@@ -1,3 +1,4 @@
++#include <cstring>
+ #include <map>
+ #include <thread>
+ #include <utility>
+@@ -7,6 +8,7 @@
+ 
+ #include "ultramodern/ultra64.h"
+ #include "ultramodern/ultramodern.hpp"
++#include "ultramodern/savestate.hpp"
+ 
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
+@@ -50,7 +52,23 @@ struct RemoveTimerAction {
+     PTR(OSTimer) timer;
+ };
+ 
+-using Action = std::variant<AddTimerAction, RemoveTimerAction>;
++// Save states: copy out every active timer (its time left), or replace them
++// all; the timer thread answers through the semaphore.
++struct SavedTimer {
++    uint32_t timer;
++    uint32_t pad;
++    int64_t remaining;      // ticks until it fires (from the moment of the copy)
++    uint64_t interval;
++    uint32_t mq;
++    uint32_t msg;
++};
++struct StateTimersAction {
++    bool restore;
++    std::vector<SavedTimer>* timers;
++    moodycamel::LightweightSemaphore* done;
++};
++
++using Action = std::variant<AddTimerAction, RemoveTimerAction, StateTimersAction>;
+ 
+ struct {
+     ultramodern::HostThread thread;
+@@ -114,6 +132,23 @@ void timer_thread(RDRAM_ARG1) {
+             firing_order.insert({ add_action->timestamp, add_action->timer });
+         } else if (const auto* remove_action = std::get_if<RemoveTimerAction>(&action)) {
+             remove_timer(remove_action->timer);
++        } else if (const auto* state_action = std::get_if<StateTimersAction>(&action)) {
++            const uint64_t now = time_now();
++            if (!state_action->restore) {
++                state_action->timers->clear();
++                for (const auto& [timer, t] : active_timers) {
++                    state_action->timers->push_back(SavedTimer{ (uint32_t)timer, 0, (int64_t)(t.timestamp - now), t.interval, (uint32_t)t.mq, (uint32_t)t.msg });
++                }
++            } else {
++                active_timers.clear();
++                firing_order.clear();
++                for (const SavedTimer& st : *state_action->timers) {
++                    const OSTime ts = now + (st.remaining > 0 ? (uint64_t)st.remaining : 0);
++                    active_timers[(PTR(OSTimer))st.timer] = ActiveTimer{ ts, st.interval, (PTR(OSMesgQueue))st.mq, (OSMesg)st.msg };
++                    firing_order.insert({ ts, (PTR(OSTimer))st.timer });
++                }
++            }
++            state_action->done->signal();
+         }
+     };
+ 
+@@ -251,3 +286,39 @@ void ultramodern::sleep_until(const std::chrono::high_resolution_clock::time_poi
+ }
+ 
+ #endif
++
++// Save states (savestate.cpp): the active timers and the game's clock.
++namespace {
++struct TimersHeader {
++    uint32_t version;
++    uint32_t count;
++    uint64_t os_time;       // osGetTime() at the copy
++};
++}
++
++void ultramodern_timers_state_save(std::vector<uint8_t>& out) {
++    std::vector<SavedTimer> timers;
++    moodycamel::LightweightSemaphore done;
++    timer_context.action_queue.enqueue(StateTimersAction{ false, &timers, &done });
++    done.wait();
++    TimersHeader h{ 1, (uint32_t)timers.size(), (uint64_t)osGetTime() };
++    const size_t at = out.size();
++    out.resize(at + sizeof(h) + timers.size() * sizeof(SavedTimer));
++    memcpy(out.data() + at, &h, sizeof(h));
++    if (!timers.empty()) memcpy(out.data() + at + sizeof(h), timers.data(), timers.size() * sizeof(SavedTimer));
++}
++
++bool ultramodern_timers_state_load(const uint8_t* data, size_t size) {
++    TimersHeader h{};
++    if (size < sizeof(h)) return false;
++    memcpy(&h, data, sizeof(h));
++    if (h.version != 1 || size != sizeof(h) + h.count * sizeof(SavedTimer)) return false;
++    std::vector<SavedTimer> timers(h.count);
++    if (h.count != 0) memcpy(timers.data(), data + sizeof(h), h.count * sizeof(SavedTimer));
++    moodycamel::LightweightSemaphore done;
++    timer_context.action_queue.enqueue(StateTimersAction{ true, &timers, &done });
++    done.wait();
++    // The game's clock goes on from the state's time.
++    osSetTime((OSTime)h.os_time);
++    return true;
++}
+-- 
+2.43.0
+

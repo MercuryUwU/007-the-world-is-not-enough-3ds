@@ -1,0 +1,465 @@
+From ba233d999d3820d1835e6460a453cdacd5ab20fc Mon Sep 17 00:00:00 2001
+From: build <a@b>
+Date: Tue, 22 Dec 2026 16:20:05 +0000
+Subject: [PATCH] Touch panel: only Save, Load and the slots
+
+---
+ src/platform/recomp3ds_internal.h |   5 -
+ src/platform/settings_menu.cpp    | 153 +++++++-----------------------
+ src/platform/touch_pad.cpp        |  18 +---
+ tools/panel_preview/preview.cpp   |  60 ++++--------
+ 4 files changed, 52 insertions(+), 184 deletions(-)
+
+diff --git a/src/platform/recomp3ds_internal.h b/src/platform/recomp3ds_internal.h
+index 03e22c8..1228229 100644
+--- a/src/platform/recomp3ds_internal.h
++++ b/src/platform/recomp3ds_internal.h
+@@ -227,11 +227,6 @@ namespace recomp3ds {
+     // console was cleared); the game thread reads what is held.
+     // over_hud: the game's HUD is on the touch screen (GameDesc::touch_area_hud).
+     void touch_pad_update(bool shown, bool over_hud, bool contact, int x, int y, bool redraw);
+-    // For the touch panel: a taller grid, how many buttons there are, and the
+-    // buttons as widgets (what is held is touch_pad_update's).
+-    void touch_pad_use_panel();
+-    size_t touch_pad_count();
+-    void touch_pad_widgets(panel::Page& page);
+     void touch_pad_set_hud_area(int col, int row, int cols, int rows);
+     uint16_t touch_pad_held();
+     // The player's two touch buttons (the Controls page), N64 buttons each
+diff --git a/src/platform/settings_menu.cpp b/src/platform/settings_menu.cpp
+index 0408858..6df1450 100644
+--- a/src/platform/settings_menu.cpp
++++ b/src/platform/settings_menu.cpp
+@@ -10,10 +10,9 @@
+ // second after the last change.
+ //
+ // All of it is drawn by the touch panel (touch_panel.h) as coloured buttons:
+-// while the menu is closed the panel's own page is up, with the save states
+-// one tap away, the settings changed most, the game's touch buttons (a page
+-// of their own) and Quit; the menu's pages are its "All options". A game
+-// that puts its HUD on the touch screen (RenderDesc::hud_on_bottom_supported)
++// while the menu is closed there is only Save, Load and the three slots
++// (Mercury's choice: simple); SELECT opens the menu's pages. A game that
++// puts its HUD on the touch screen (RenderDesc::hud_on_bottom_supported)
+ // keeps the text console and the text menu instead.
+ //
+ // The 3D page holds the stereo rows: the 3D slider sets the strength, these
+@@ -940,8 +939,7 @@ using recomp3ds::panel::Page;
+ using recomp3ds::panel::Widget;
+ 
+ bool g_panel = false;                   // the panel, not the text menu (settings_menu_init)
+-enum PanelPage { PanelHome, PanelPad, PanelQuit, PanelPrompt, PanelOptions };   // PanelOptions + g_page: the menu's pages
+-int g_panel_page = PanelHome;           // while the menu is closed
++enum PanelPage { PanelHome, PanelPrompt, PanelOptions };    // PanelOptions + g_page: the menu's pages
+ Page g_panel_drawn;                     // what is on the screen, for the touches
+ int g_panel_pressed = -1;               // the widget under the finger
+ const char* g_panel_hint = "";
+@@ -951,7 +949,7 @@ u64 g_toast_until = 0;
+ bool g_slot_used[4] = {};               // read when the home page opens and after a save: the card is slow
+ 
+ enum PanelAction {
+-    ActNone, ActSave, ActLoad, ActSlot, ActSound, ActFrames, ActPad, ActLight, ActOptions, ActQuit, ActHome, ActQuitNow,
++    ActNone, ActSave, ActLoad, ActSlot, ActQuit, ActResume, ActClose,
+     ActTab, ActLabel, ActUp, ActDown, ActDec, ActInc,
+ };
+ 
+@@ -963,30 +961,14 @@ void panel_toast(const char* text, int seconds) {
+     g_toast_until = svcGetSystemTick() + (u64)seconds * SYSCLOCK_ARM11;
+ }
+ 
+-int battery_level() {
+-    static bool tried = false, ready = false;
+-    static u64 next = 0;
+-    static u8 level = 0;
+-    if (!tried) { tried = true; ready = R_SUCCEEDED(ptmuInit()); }
+-    if (!ready) return -1;
+-    const u64 now = svcGetSystemTick();
+-    if (now >= next) {
+-        next = now + 20ull * SYSCLOCK_ARM11;
+-        if (R_FAILED(PTMU_GetBatteryLevel(&level))) ready = false;
+-    }
+-    return level;
+-}
+-
+ void panel_header(Page& p) {
+     char s[44];
+     // The title takes the big letters when they leave room for the rest.
+-    p.text(8, 3, 214, 21, kTitle, g_game_name, Align::Left, recomp3ds::panel::text_width(g_game_name, false) > 214);
++    p.text(8, 3, 250, 21, kTitle, g_game_name, Align::Left, recomp3ds::panel::text_width(g_game_name, false) > 250);
++    // The frame rate, with the Performance monitor row on.
+     snprintf(s, sizeof(s), "%d fps", g_panel_fps);
+     const bool fps = g_perf_monitor != 0 && g_panel_fps >= 0;
+-    p.text(224, 3, 44, 21, g_panel_fps >= 28 ? 0x66FF66 : g_panel_fps >= 20 ? 0xFFD94D : 0xFF6666, fps ? s : "", Align::Right);
+-    const int battery = battery_level();
+-    snprintf(s, sizeof(s), "bat %d/5", battery);
+-    p.text(270, 3, 46, 21, battery == 1 ? 0xFF6666 : kSoft, battery >= 0 ? s : "", Align::Right);
++    p.text(262, 3, 50, 21, g_panel_fps >= 28 ? 0x66FF66 : g_panel_fps >= 20 ? 0xFFD94D : 0xFF6666, fps ? s : "", Align::Right);
+ }
+ 
+ void panel_status(Page& p, int x, int y, int w, const char* otherwise) {
+@@ -1002,41 +984,13 @@ void make_home(Page& p) {
+     }
+     panel_header(p);
+     panel_status(p, 8, 24, 304, g_panel_hint);
+-    constexpr int kL = 8, kR = 163, kW = 149;
+-    p.add(kL, 44, kW, 40, kGreen, "Save state", ActSave);
+-    p.add(kR, 44, kW, 40, kCyan, "Load state", ActLoad);
++    p.add(8, 48, 149, 112, kGreen, "Save", ActSave);
++    p.add(163, 48, 149, 112, kCyan, "Load", ActLoad);
+     for (int i = 1; i <= 3; i++) {
+         snprintf(s, sizeof(s), "Slot %d: %s", i, g_slot_used[i] ? "saved" : "empty");
+-        Widget& w = p.add(kL + (i - 1) * 103, 90, 98, 30, i == g_state_slot ? kAmber : kDim, s, ActSlot, i);
++        Widget& w = p.add(8 + (i - 1) * 103, 170, 98, 60, i == g_state_slot ? kAmber : kDim, s, ActSlot, i);
+         w.small_font = true;
+     }
+-    snprintf(s, sizeof(s), "Sound: %s", g_audio_mode != 0 ? "On" : "Off");
+-    p.add(kL, 126, kW, 32, kPurple, s, ActSound);
+-    static const char* const kFrames[] = { "Normal", "30 fps", "Smooth 60" };
+-    snprintf(s, sizeof(s), "Speed: %s", kFrames[rt64_3ds::settings().frame_cap]);
+-    p.add(kR, 126, kW, 32, kBlue, s, ActFrames);
+-    snprintf(s, sizeof(s), "Light: %s", kBrightnessNames[g_brightness[1]]);
+-    // Without touch buttons the light has the row to itself.
+-    const bool pad = recomp3ds::touch_pad_count() > 0;
+-    if (pad) p.add(kL, 164, kW, 32, kAmber, "Touch buttons", ActPad);
+-    p.add(pad ? kR : kL, 164, pad ? kW : kR + kW - kL, 32, kBlue, s, ActLight);
+-    p.add(kL, 202, kW, 32, kGrey, "All options", ActOptions);
+-    p.add(kR, 202, kW, 32, kRed, "Quit game", ActQuit);
+-}
+-
+-void make_pad(Page& p) {
+-    panel_header(p);
+-    panel_status(p, 8, 23, 304, "Hold a button as on the N64 pad");
+-    recomp3ds::touch_pad_widgets(p);
+-    p.add(8, 206, 304, 30, kGrey, "Back", ActHome);
+-}
+-
+-void make_quit(Page& p) {
+-    panel_header(p);
+-    p.text(8, 56, 304, 24, 0xFFFFFF, "Quit the game?", Align::Centre, false);
+-    p.text(8, 84, 304, 18, kSoft, "What you did since your last save is lost.", Align::Centre);
+-    p.add(8, 126, 149, 48, kRed, "Quit", ActQuitNow);
+-    p.add(163, 126, 149, 48, kGreen, "Keep playing", ActHome);
+ }
+ 
+ // The menu's pages: the tabs, seven rows (kSlots, scrolled by g_top) of a
+@@ -1055,7 +1009,7 @@ void make_options(Page& p) {
+         w.lit = cur && g_sel < 0;       // the D-pad is on the tabs
+         x += tw + 4;
+     }
+-    p.add(x, 4, 316 - x, 26, kGreen, "Back", ActHome).small_font = true;
++    p.add(x, 4, 316 - x, 26, kGreen, "Back", ActClose).small_font = true;
+     int idx[kMaxRows];
+     const int n = page_rows(g_page, idx);
+     for (int v = 0; v < kSlots && g_top + v < n; v++) {
+@@ -1083,67 +1037,26 @@ void make_options(Page& p) {
+ void panel_show() {
+     static Page p;
+     p.count = 0;
+-    p.id = g_open ? PanelOptions + g_page : g_panel_page;
++    p.id = g_open ? PanelOptions + g_page : PanelHome;
+     if (g_open) make_options(p);
+-    else if (g_panel_page == PanelPad) make_pad(p);
+-    else if (g_panel_page == PanelQuit) make_quit(p);
+     else make_home(p);
+     if (g_panel_pressed >= 0 && g_panel_pressed < (int)p.count) p.w[g_panel_pressed].lit = true;
+     recomp3ds::screen_panel_draw(p);
+     g_panel_drawn = p;
+ }
+ 
+-void panel_go(int page) {
+-    g_panel_page = page;
+-    if (page == PanelHome) g_slots_read = false;
+-}
+-
+-// A row changed from the home page, as the menu's step() does it.
+-void set_row(const char* key, int v) {
+-    for (int i = 0; i < g_row_count; i++) {
+-        Row& r = g_rows[i];
+-        if (strcmp(r.key, key) != 0) continue;
+-        *r.value = v;
+-        fprintf(stderr, "settings: %s=%d\n", key, v);
+-        if (r.on_change != nullptr) r.on_change(v);
+-        save();                         // no menu to close: written now
+-    }
+-}
+-
+ void panel_act(int action, int arg) {
+     switch (action) {
+         case ActSave: state_act((void*)1, 0); break;
+         case ActLoad: state_act(nullptr, 0); break;
+         // Not while a state is on its way: its note names the slot.
+-        case ActSlot: if (g_state_op == 0) set_row("state_slot", arg); break;
+-        case ActSound: {
+-            static int on = 0;          // the priority to go back to
+-            if (g_audio_mode != 0) on = g_audio_mode;
+-            bool is_new_3ds = false;
+-            APT_CheckNew3DS(&is_new_3ds);
+-            set_row("audio_mode", g_audio_mode != 0 ? 0 : on != 0 ? on : is_new_3ds ? 2 : 1);
+-            break;
+-        }
+-        case ActFrames: {
+-            for (int i = 0; i < g_row_count; i++) {
+-                if (strcmp(g_rows[i].key, "frame_cap") == 0) { set_row("frame_cap", *g_rows[i].value >= g_rows[i].hi ? 0 : *g_rows[i].value + 1); break; }
+-            }
++        case ActSlot:
++            // Not while a state is on its way: its note names the slot.
++            if (g_state_op != 0 || arg == g_state_slot) break;
++            g_state_slot = arg;
++            save();                     // no menu to close: written now
+             break;
+-        }
+-        case ActLight: {
+-            const int v = (g_brightness[1] + 1) % 6;
+-            set_row("brightness_top", v);
+-            set_row("brightness_bottom", v);
+-            break;
+-        }
+-        case ActPad: panel_go(PanelPad); break;
+-        case ActOptions: recomp3ds::settings_menu_toggle(); break;
+-        case ActQuit: panel_go(PanelQuit); break;
+-        case ActHome:
+-            if (g_open) recomp3ds::settings_menu_toggle();
+-            else panel_go(PanelHome);
+-            break;
+-        case ActQuitNow: recomp3ds::request_exit(); break;
++        case ActClose: recomp3ds::settings_menu_toggle(); break;
+         case ActTab: touch_act({ TouchTab, arg }); break;
+         case ActLabel: touch_act({ TouchLabel, arg }); break;
+         case ActUp: touch_act({ TouchUp, 0 }); break;
+@@ -1190,15 +1103,14 @@ void panel_update(bool contact, int x, int y) {
+     static bool begun = false;
+     if (!begun) { begun = true; recomp3ds::screen_panel_begin(); }
+     if (!recomp3ds::screen_panel_active()) return;     // a last message has the screen
+-    const int page = g_open ? -1 : g_panel_page;
++    const bool open = g_open;
+     const int tapped = panel_touch(contact, x, y);
+     if (tapped >= 0) {
+         const Widget w = g_panel_drawn.w[tapped];
+         panel_act(w.action, w.arg);
+         // Another page: the finger is on nothing of it.
+-        if ((g_open ? -1 : g_panel_page) != page || w.action == ActTab) g_panel_pressed = -1;
++        if (g_open != open || w.action == ActTab) g_panel_pressed = -1;
+     }
+-    recomp3ds::touch_pad_update(!g_open && g_panel_page == PanelPad, false, contact, x, y, false);
+     panel_show();
+ }
+ 
+@@ -1214,8 +1126,8 @@ void recomp3ds::settings_panel_prompt(bool quit_restarts) {
+     panel_header(p);
+     p.text(8, 56, 304, 24, 0xFFFFFF, "Paused", Align::Centre, false);
+     p.text(8, 84, 304, 18, kSoft, quit_restarts ? "Quitting restarts the console." : "Quitting loses what you did since saving.", Align::Centre);
+-    p.add(8, 126, 149, 48, kRed, "X: Quit", ActQuitNow);
+-    p.add(163, 126, 149, 48, kGreen, "B: Keep playing", ActHome);
++    p.add(8, 126, 149, 48, kRed, "X: Quit", ActQuit);
++    p.add(163, 126, 149, 48, kGreen, "B: Keep playing", ActResume);
+     recomp3ds::screen_panel_draw(p);
+     g_panel_drawn = p;
+     g_panel_pressed = -1;
+@@ -1229,7 +1141,7 @@ recomp3ds::PromptTap recomp3ds::settings_panel_prompt_tap() {
+     const int tapped = panel_touch(scan.touching, scan.touch_x, scan.touch_y);
+     if (tapped < 0) return PromptTap::None;
+     g_panel_pressed = -1;               // the finger, still down, is on nothing of the next page
+-    return g_panel_drawn.w[tapped].action == ActQuitNow ? PromptTap::Quit : PromptTap::Resume;
++    return g_panel_drawn.w[tapped].action == ActQuit ? PromptTap::Quit : PromptTap::Resume;
+ }
+ 
+ #ifdef RECOMP_STATIC_MODS
+@@ -1381,9 +1293,9 @@ void recomp3ds::settings_menu_init(const char* base_path, const GameDesc& desc)
+                       apply_buttons, shown ? PageControls : recomp3ds::PageCount, 1, nullptr });
+         }
+         add_row({ "touch_button_1", "Touch button 1", 0, recomp3ds::kN64Choices - 1, &g_touch_choice[0], recomp3ds::kN64ChoiceNames, false, nullptr,
+-                  apply_touch, PageControls, 1, nullptr });
++                  apply_touch, desc.render.hud_on_bottom_supported ? PageControls : recomp3ds::PageCount, 1, nullptr });
+         add_row({ "touch_button_2", "Touch button 2", 0, recomp3ds::kN64Choices - 1, &g_touch_choice[1], recomp3ds::kN64ChoiceNames, false, nullptr,
+-                  apply_touch, PageControls, 1, nullptr });
++                  apply_touch, desc.render.hud_on_bottom_supported ? PageControls : recomp3ds::PageCount, 1, nullptr });
+         add_row({ "reset_controls", "Reset controls", 0, 1, &g_reset_value, kResetNames, false, nullptr, nullptr, PageControls, 1, nullptr,
+                   true, reset_controls, nullptr });
+     }
+@@ -1396,8 +1308,8 @@ void recomp3ds::settings_menu_init(const char* base_path, const GameDesc& desc)
+     g_panel = !desc.render.hud_on_bottom_supported;
+     if (g_panel) {
+         recomp3ds::panel::set_background(desc.panel_color);
+-        recomp3ds::touch_pad_use_panel();
+-        g_panel_hint = desc.panel_hint != nullptr ? desc.panel_hint : "SELECT: all options   HOME: quit";
++        g_perf_monitor = 0;
++        g_panel_hint = desc.panel_hint != nullptr ? desc.panel_hint : "SELECT: settings   HOME: quit";
+     }
+     const int state_page = g_panel ? recomp3ds::PageCount : PageGame;
+     add_row({ "state_slot", "State slot", 1, 3, &g_state_slot, kStateSlotNames, false, nullptr, nullptr, state_page, 1, nullptr });
+@@ -1414,7 +1326,8 @@ void recomp3ds::settings_menu_init(const char* base_path, const GameDesc& desc)
+     g_hud_supported = desc.render.hud_on_bottom_supported;
+     recomp3ds::touch_pad_set_hud_area(desc.touch_area_hud.col, desc.touch_area_hud.row, desc.touch_area_hud.cols, desc.touch_area_hud.rows);
+     if (g_hud_supported) g_perf_monitor = 0;
+-    add_row({ "perf_monitor", "Performance monitor", 0, 1, &g_perf_monitor, kPerfMonitorNames, false, nullptr, apply_perf_monitor, PageGame, 1, nullptr });
++    // The panel starts without the frame rate, whatever an older build saved.
++    add_row({ g_panel ? "panel_fps" : "perf_monitor", "Performance monitor", 0, 1, &g_perf_monitor, kPerfMonitorNames, false, nullptr, apply_perf_monitor, PageGame, 1, nullptr });
+     add_row({ "frame_cap", "Frame rate", 0, desc.render.frame_interpolation ? 2 : 1, &st.frame_cap, kFrameCapNames, false, nullptr, nullptr, PageGame, 1, nullptr });
+     if (g_hud_supported) {
+         g_hud_bottom = st.hud_on_bottom ? 1 : 0;
+@@ -1509,10 +1422,8 @@ const recomp3ds::DebugSettings& recomp3ds::debug_settings() { return g_dbg; }
+ void recomp3ds::settings_menu_toggle() {
+     g_open = !g_open;
+     if (g_open) add_mod_rows();
+-    else {
+-        if (g_dirty) save();
+-        panel_go(PanelHome);
+-    }
++    else if (g_dirty) save();
++    g_slots_read = false;
+     g_redraw = true;
+ }
+ 
+diff --git a/src/platform/touch_pad.cpp b/src/platform/touch_pad.cpp
+index 492b190..82d42b8 100644
+--- a/src/platform/touch_pad.cpp
++++ b/src/platform/touch_pad.cpp
+@@ -20,7 +20,6 @@
+ #include "recomp3ds.h"
+ #include "recomp3ds_internal.h"
+ #include "rt64_3ds.h"
+-#include "touch_panel.h"
+ 
+ namespace {
+ 
+@@ -31,7 +30,6 @@ constexpr int kFirstRow = 5, kLastRow = 19;
+ // Where the grid goes, in cells.
+ struct Area { int col, row, cols, rows; };
+ constexpr Area kUsualArea{ 0, kFirstRow, 40, kLastRow - kFirstRow + 1 };
+-Area g_usual_area = kUsualArea;         // the panel's is taller (touch_pad_use_panel)
+ Area g_hud_area{ 0, 0, 0, 0 };          // GameDesc::touch_area_hud (none: no columns)
+ // The safe area's buttons are at least this tall (cells), for a finger.
+ constexpr int kHudMinHeight = 2;
+@@ -183,7 +181,7 @@ void place_live(bool over_hud) {
+         }
+         g_see_through = true;
+     }
+-    lay_out(g_live, g_live_count, g_usual_area, 1);
++    lay_out(g_live, g_live_count, kUsualArea, 1);
+ }
+ 
+ // The grid from its three sources (main thread).
+@@ -291,20 +289,6 @@ uint16_t recomp3ds::touch_pad_held() {
+     return g_held.load(std::memory_order_relaxed);
+ }
+ 
+-void recomp3ds::touch_pad_use_panel() { g_usual_area = Area{ 1, kFirstRow, 38, 20 }; }
+-
+-size_t recomp3ds::touch_pad_count() { return g_live_count; }
+-
+-void recomp3ds::touch_pad_widgets(panel::Page& page) {
+-    for (size_t i = 0; i < g_live_count; i++) {
+-        const LabelButton& b = g_live[i];
+-        // The N64 pad's own colours.
+-        const uint32_t color = b.hold == N64_A ? 0x2F62C8 : b.hold == N64_B ? 0x2E9E4A : b.hold == N64_START ? 0xC83A32
+-                             : (b.hold & (N64_CUP | N64_CDOWN | N64_CLEFT | N64_CRIGHT)) ? 0xC79418 : 0x5F6780;
+-        page.add(b.col * 8, b.row * 8, b.w * 8, b.h * 8, color, b.label).lit = (int)i == g_active;
+-    }
+-}
+-
+ void recomp3ds::touch_pad_set_hud_area(int col, int row, int cols, int rows) {
+     g_hud_area = Area{ col, row, cols, rows };
+ }
+diff --git a/tools/panel_preview/preview.cpp b/tools/panel_preview/preview.cpp
+index 1b26aad..75e40cf 100644
+--- a/tools/panel_preview/preview.cpp
++++ b/tools/panel_preview/preview.cpp
+@@ -41,8 +41,6 @@ Result gspLcdInit(void) { return 0; }
+ Result GSPLCD_SetBrightness(u32, u32) { return 0; }
+ void aptHook(aptHookCookie*, aptHookFn, void*) {}
+ Result APT_CheckNew3DS(bool* n) { *n = true; return 0; }
+-Result ptmuInit(void) { return 0; }
+-Result PTMU_GetBatteryLevel(u8* l) { *l = 4; return 0; }
+ }
+ // ---- the renderer and the rest of the platform
+ rt64_3ds::Settings& rt64_3ds::settings() { static Settings s; return s; }
+@@ -123,67 +121,47 @@ int main(int argc, char** argv) {
+     const int before = g_draws;
+     frames(60);
+     CHECK(g_draws == before);                                   // nothing redrawn while nothing changes
+-    tap(260, 105);                                              // slot 3
++    tap(260, 200);                                              // slot 3
+     CHECK(g_ss_op == -1);
+-    tap(80, 60);                                                // Save state
++    tap(80, 100);                                               // Save
+     CHECK(g_ss_op == (int)ultramodern::savestate::Op::Save && g_ss_slot == 3);
+-    g_ss_op = -1;
+-    tap(60, 105);                                               // the slot can't change while it saves
++    tap(60, 200);                                               // the slot can't change while it saves
+     g_used[3] = true; g_ss_pending = false; g_ss_result = ultramodern::savestate::Result::Saved;
+     frames(3);
+     shot(out + "/saved.ppm");
+     frames(120);
+-    tap(240, 60);                                               // Load state
++    tap(240, 100);                                              // Load
+     CHECK(g_ss_op == (int)ultramodern::savestate::Op::Load && g_ss_slot == 3);
+     g_ss_pending = false; g_ss_result = ultramodern::savestate::Result::Loaded;
+     frames(120);
+     g_ss_op = -1;
+-    tap(160, 105); tap(240, 60);                                // slot 2 is empty
++    tap(160, 200); tap(240, 100);                               // slot 2 is empty
+     CHECK(g_ss_op == -1);
+     shot(out + "/empty.ppm");
+-    const int cap = st.frame_cap;
+-    tap(240, 140);
+-    CHECK(st.frame_cap == (cap + 1) % 3);
+-    tap(80, 180);                                               // Touch buttons
+-    g_x = 60; g_y = 50; g_touch = true; frames(5);
+-    CHECK(touch_pad_held() == N64_A);
+-    shot(out + "/pad.ppm");
+-    g_touch = false; frames(20);
+-    CHECK(touch_pad_held() == 0);
+-    tap(160, 220);                                              // Back
+-    g_x = 60; g_y = 50; g_touch = true; frames(1);
+     CHECK(touch_pad_held() == 0);
+-    g_touch = false; frames(6);
+-    g_ss_op = -1;
+-    tap(80, 218);                                               // All options
++    g_keys = KEY_SELECT; settings_menu_toggle(); g_keys = 0; frames(2);     // SELECT (recomp3ds_run.cpp)
+     CHECK(settings_menu_open());
+     shot(out + "/options-game.ppm");
+     tap(120, 16);                                               // the 3D tab
+     const int sep = st.sep_slider;
+     g_x = 303; g_y = 46; g_touch = true; frames(90); g_touch = false; frames(6);
+     CHECK(st.sep_slider > sep + 5);                             // held: it repeats
+-    shot(out + "/options-3d.ppm");
+-    tap(200, 16);
+-    tap(290, 224); tap(290, 224); tap(290, 224);
+-    shot(out + "/options-controls.ppm");
+-    g_keys = KEY_DDOWN; frames(2); g_keys = 0; frames(2);       // the D-pad still works it
+-    tap(290, 16);
++    tap(290, 16);                                               // Back
+     CHECK(!settings_menu_open());
+-    tap(240, 218);                                              // Quit game
+-    shot(out + "/quit.ppm");
+-    CHECK(g_exits == 0);
+-    tap(240, 150);                                              // Keep playing
+-    CHECK(g_exits == 0);
+     settings_panel_prompt(false);                               // HOME
+     shot(out + "/home-prompt.ppm");
+-    PromptTap t = PromptTap::None;
+-    g_x = 240; g_y = 150;
+-    for (int i = 0; i < 20 && t == PromptTap::None; i++) { g_tick += SYSCLOCK_ARM11 / 60; g_touch = i > 8; t = settings_panel_prompt_tap(); }
+-    CHECK(t == PromptTap::Resume);
+-    frames(3); g_touch = false; frames(6);
+-    CHECK(g_exits == 0 && !settings_menu_open());
+-    tap(240, 218); tap(80, 150);
+-    CHECK(g_exits == 1);
++    auto prompt = [&](int x) {
++        PromptTap t = PromptTap::None;
++        g_x = x; g_y = 150;
++        for (int i = 0; i < 20 && t == PromptTap::None; i++) { g_tick += SYSCLOCK_ARM11 / 60; g_touch = i > 8; t = settings_panel_prompt_tap(); }
++        return t;
++    };
++    CHECK(prompt(240) == PromptTap::Resume);
++    g_ss_op = -1;
++    frames(30); g_touch = false; frames(6);
++    CHECK(g_ss_op == -1 && !settings_menu_open());              // the finger still down did nothing to the page under it
++    settings_panel_prompt(false);
++    CHECK(prompt(80) == PromptTap::Quit);
+     printf("%d failed\n", g_failed);
+     return g_failed != 0;
+ }
+-- 
+2.43.0
+

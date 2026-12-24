@@ -1,0 +1,94 @@
+diff --git a/src/platform/settings_menu.cpp b/src/platform/settings_menu.cpp
+index b1c1136..ce9da65 100644
+--- a/src/platform/settings_menu.cpp
++++ b/src/platform/settings_menu.cpp
+@@ -3,9 +3,11 @@
+ // page's Hold SELECT row; see recomp3ds_run.cpp).
+ // While it is open the D-pad works it and the game does not see the D-pad:
+ // up/down chooses a row, left/right changes it (held to repeat); on the tab
+-// row at the top left/right changes the page. A tap chooses a tab or a row
+-// (values change with the D-pad only, which leaves the row's width to its
+-// label). Values go to <base>/settings.ini a second after the last change.
++// row at the top left/right changes the page. A tap chooses a tab or a row;
++// a tap on a row's value changes it as left/right would ("<" half: down,
++// ">" half: up; held to repeat on a number), so the whole menu, the save
++// states included, works by touch alone. Values go to <base>/settings.ini a
++// second after the last change.
+ //
+ // The 3D page holds the stereo rows: the 3D slider sets the strength, these
+ // its shape (the owner's desktop settings, same units and defaults). The
+@@ -303,6 +305,13 @@ void draw_row(int slot) {
+     else if (*r.value == 0 && r.zero_text != nullptr) snprintf(val, sizeof(val), "%s", r.zero_text);
+     else if (r.tenths) snprintf(val, sizeof(val), "%d.%d", *r.value / 10, *r.value % 10);
+     else snprintf(val, sizeof(val), "%d%s", *r.value, r.suffix != nullptr ? r.suffix : "");
++    // "< value >": the halves of the value are touch targets (touch_target).
++    if (strlen(val) + 4 <= (size_t)kValueWidth) {
++        char boxed[24];
++        snprintf(boxed, sizeof(boxed), "< %-*s>", kValueWidth - 3, val);
++        memcpy(val, boxed, sizeof(val));
++        val[sizeof(val) - 1] = 0;
++    }
+     const bool sel = slot == g_sel;
+     // A value wider than its column ("Debug Capture") takes the room from
+     // the label's (touches go by the line, not the column).
+@@ -354,7 +363,7 @@ void apply_perf_monitor(int v) {
+ }
+ 
+ void draw_hint() {
+-    const char* hint = g_open ? "SELECT: close   D-Pad: choose, change" : g_perf_monitor != 0 ? "SELECT: settings" : "";
++    const char* hint = g_open ? "SELECT: close  Tap < > or D-Pad: change" : g_perf_monitor != 0 ? "SELECT: settings" : "";
+     recomp3ds::screen_printf("\x1b[%d;0H%-40s", kHintRow, hint);
+ }
+ 
+@@ -616,7 +625,7 @@ void reset_controls(void*, int) {
+ int g_state_slot = 1;
+ int g_state_save_value = 0, g_state_load_value = 0;
+ const char* const kStateSlotNames[] = { "1", "2", "3" };
+-const char* const kStateActNames[] = { "Press >", "Press >" };
++const char* const kStateActNames[] = { "Tap", "Tap" };   // a tap on the value or left/right acts
+ char g_state_note[24] = "";
+ int g_state_shown = -1;                 // the result last put on the note
+ int g_state_op = 0;
+@@ -707,7 +716,7 @@ void turn_page(int d) {
+ }
+ 
+ // What a touch at (x, y) lands on.
+-enum TouchKind { TouchNone, TouchTab, TouchLabel, TouchUp, TouchDown };
++enum TouchKind { TouchNone, TouchTab, TouchLabel, TouchUp, TouchDown, TouchDec, TouchInc };
+ struct TouchTarget {
+     TouchKind kind = TouchNone;
+     int arg = 0;                        // the page of a tab, the row of the others
+@@ -732,6 +741,10 @@ TouchTarget touch_target(int x, int y) {
+         if (!on_line(kFirstRow + v * kRowStep)) continue;
+         const int s = g_top + v;
+         if (s >= page_count(g_page)) return {};
++        // The value's column (draw_row: "> " + label + " " + value, a value
++        // of the usual width): its left half steps down, its right half up.
++        constexpr int kValueCol = 2 + kLabelWidth + 1;
++        if (col >= kValueCol - 1) return { col < kValueCol + kValueWidth / 2 ? TouchDec : TouchInc, s };
+         return { TouchLabel, s };
+     }
+     return {};
+@@ -743,12 +756,22 @@ void touch_act(const TouchTarget& t) {
+         case TouchLabel: select_slot(t.arg); break;
+         case TouchUp: scroll_to(g_top - 1); break;
+         case TouchDown: scroll_to(g_top + 1); break;
++        case TouchDec:
++        case TouchInc:
++            if (g_sel != t.arg) select_slot(t.arg);
++            step(t.arg, t.kind == TouchDec ? -1 : 1);
++            break;
+         default: break;
+     }
+ }
+ 
+ // Held, these repeat: the scroll markers.
+ bool touch_repeats(const TouchTarget& t) {
++    if (t.kind == TouchDec || t.kind == TouchInc) {
++        // Numbers repeat; named values (and the save-state actions) once a tap.
++        int idx[kMaxRows];
++        return t.arg < page_rows(g_page, idx) && g_rows[idx[t.arg]].names == nullptr;
++    }
+     return t.kind == TouchUp || t.kind == TouchDown;
+ }
+ 

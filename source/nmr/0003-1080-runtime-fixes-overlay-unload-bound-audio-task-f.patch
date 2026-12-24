@@ -1,0 +1,89 @@
+From a4e04cbfde94315d99bb8fc02c7d689bf649476c Mon Sep 17 00:00:00 2001
+From: build <a@b>
+Date: Thu, 17 Dec 2026 08:15:57 +0000
+Subject: [PATCH 3/3] 1080: runtime fixes (overlay unload bound, audio task
+ failure, slowdown hook stub)
+
+---
+ N64Recomp                                       |  2 +-
+ librecomp/src/overlays.cpp                      |  2 +-
+ librecomp/src/rsp.cpp                           | 15 +++++++++++++++
+ ultramodern/include/ultramodern/ultramodern.hpp |  3 +++
+ ultramodern/src/events.cpp                      |  4 ++++
+ 5 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/N64Recomp b/N64Recomp
+index 81213c1..179a562 160000
+--- a/N64Recomp
++++ b/N64Recomp
+@@ -1 +1 @@
+-Subproject commit 81213c1831fab2521a6a5459c67b63437d67e253
++Subproject commit 179a5620ebbf5b024b07e90230f12f7b599875e5
+diff --git a/librecomp/src/overlays.cpp b/librecomp/src/overlays.cpp
+index 5a0d2a1..bc434b2 100644
+--- a/librecomp/src/overlays.cpp
++++ b/librecomp/src/overlays.cpp
+@@ -243,7 +243,7 @@ extern "C" void unload_overlays(int32_t ram_addr, uint32_t size) {
+         const auto& section = sections_info.code_sections[it->section_table_index];
+ 
+         // Check if the unloaded region overlaps with the loaded section
+-        if (ram_addr < (it->loaded_ram_addr + section.size) && (ram_addr + size) >= it->loaded_ram_addr) {
++        if (ram_addr < (it->loaded_ram_addr + section.size) && (ram_addr + size) > it->loaded_ram_addr) {
+             // Check if the section isn't entirely in the loaded region
+             if (ram_addr > it->loaded_ram_addr || (ram_addr + size) < (it->loaded_ram_addr + section.size)) {
+                 fprintf(stderr,
+diff --git a/librecomp/src/rsp.cpp b/librecomp/src/rsp.cpp
+index 1cb3f6a..55569c8 100644
+--- a/librecomp/src/rsp.cpp
++++ b/librecomp/src/rsp.cpp
+@@ -54,6 +54,21 @@ bool recomp::rsp::run_task(uint8_t* rdram, const OSTask* task) {
+     // Ensure that the ucode exited correctly
+     if (exit_reason != RspExitReason::Broke) {
+         fprintf(stderr, "RSP ucode %" PRIu32 " exited unexpectedly. exit_reason: %i\n", task->t.type, static_cast<int>(exit_reason));
++        static int reports = 0;
++        if (reports < 5) {
++            reports++;
++            fprintf(stderr, "[rsp] ucode %08X ucode_data %08X data_ptr %08X data_size %X\n", (unsigned)(uintptr_t)task->t.ucode, (unsigned)(uintptr_t)task->t.ucode_data, (unsigned)(uintptr_t)task->t.data_ptr, (unsigned)task->t.data_size);
++            fprintf(stderr, "[rsp] dmem 0x00:");
++            for (int i = 0; i < 0x40; i++) fprintf(stderr, " %02X", dmem[i ^ 3]);
++            fprintf(stderr, "\n[rsp] rdram:   ");
++            uint32_t ud = (uint32_t)(uintptr_t)task->t.ucode_data & 0xFFFFF8;
++            for (int i = 0; i < 0x40; i++) fprintf(stderr, " %02X", rdram[(ud + i) ^ 3]);
++            fprintf(stderr, "\n");
++        }
++        // A failed audio task costs one audio frame; carry on instead of quitting the game.
++        if (task->t.type == M_AUDTASK) {
++            return true;
++        }
+         assert(exit_reason == RspExitReason::Broke);
+         return false;
+     }
+diff --git a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
+index c0a18f4..e60f39c 100644
+--- a/ultramodern/include/ultramodern/ultramodern.hpp
++++ b/ultramodern/include/ultramodern/ultramodern.hpp
+@@ -195,6 +195,9 @@ void set_entrypoint_thread();
+ bool is_entrypoint_thread();
+ bool is_game_thread();
+ void submit_rsp_task(RDRAM_ARG PTR(OSTask) task);
++// Optional: called after each graphics task is drawn; returns how long (in microseconds) the N64 would have
++// needed for it, or 0. The task is then reported done only after that time, as the N64's slowdown.
++void set_gfx_task_time_callback(double (*callback)());
+ void send_si_message();
+ // The RDP's freeze bit changed (osDpSetStatus): while it is set, a finished
+ // display list's DP completion is held, and it is sent when the bit clears.
+diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
+index 90e44b9..736870c 100644
+--- a/ultramodern/src/events.cpp
++++ b/ultramodern/src/events.cpp
+@@ -910,3 +910,7 @@ bool ultramodern_events_state_load(const uint8_t* data, size_t size) {
+     if (e.held_count != 0) memcpy(held_tasks.data(), data + sizeof(e), e.held_count * sizeof(HeldTask));
+     return true;
+ }
++
++// 1080's N64 slowdown option needs a hook here on the desktop; on the 3DS the
++// DP completion already waits for the renderer, so the callback is ignored.
++void ultramodern::set_gfx_task_time_callback(double (*)()) {}
+-- 
+2.43.0
+

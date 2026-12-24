@@ -1,0 +1,366 @@
+From 1ec3783afe0cf3878a1ce68feb84c363bfb8fabe Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 03:00:15 +0000
+Subject: [PATCH 2/3] Save states: park external waits (kind 3), wake-ups after
+ a load
+
+---
+ ultramodern/include/ultramodern/savestate.hpp |   3 +
+ .../include/ultramodern/ultramodern.hpp       |   7 +-
+ ultramodern/src/mesgqueue.cpp                 |  41 +++++-
+ ultramodern/src/savestate.cpp                 | 130 ++++++++++++++----
+ 4 files changed, 154 insertions(+), 27 deletions(-)
+
+diff --git a/ultramodern/include/ultramodern/savestate.hpp b/ultramodern/include/ultramodern/savestate.hpp
+index acfc3cd..4af92de 100644
+--- a/ultramodern/include/ultramodern/savestate.hpp
++++ b/ultramodern/include/ultramodern/savestate.hpp
+@@ -75,6 +75,9 @@ UltraThreadContext* alloc_thread_context(PTR(OSThread) owner);
+ void free_thread_context(UltraThreadContext* c);
+ void run_game_thread(UltraThreadContext* c, void (*fn)(void*), void* arg);
+ void park(UltraThreadContext* c);           // replaces running.wait()
++// wait_for_external_message's wait, parked: false if this thread can't park
++// (the caller then waits as before). out: 16 bytes, the message.
++bool park_external(void* out);
+ 
+ } // namespace savestate
+ } // namespace ultramodern
+diff --git a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
+index 334055d..c0a18f4 100644
+--- a/ultramodern/include/ultramodern/ultramodern.hpp
++++ b/ultramodern/include/ultramodern/ultramodern.hpp
+@@ -38,8 +38,13 @@ struct UltraThreadContext {
+     uint32_t ss_int_mask = 0;
+     volatile int32_t ss_parked = 0;
+     // How it parked: 0 waiting to be resumed (wait_for_resumed), 1 held at a
+-    // hold point (savestate::hold_point), 2 the thread taking the state.
++    // hold point (savestate::hold_point), 2 the thread taking the state,
++    // 3 waiting for an external message (wait_for_external_message).
+     volatile int32_t ss_kind = 0;
++    // Wake-ups a loaded state sent it to look at its kind again, and the
++    // external message a kind 3 wait got.
++    volatile int32_t ss_kick = 0;
++    uint32_t ss_msg[4] = {};
+ };
+ 
+ namespace ultramodern {
+diff --git a/ultramodern/src/mesgqueue.cpp b/ultramodern/src/mesgqueue.cpp
+index 546cf70..c1de88e 100644
+--- a/ultramodern/src/mesgqueue.cpp
++++ b/ultramodern/src/mesgqueue.cpp
+@@ -1,3 +1,4 @@
++#include <cstring>
+ #include <bitset>
+ #include <thread>
+ 
+@@ -13,6 +14,7 @@ struct QueuedMessage {
+     bool jam;
+     bool requeue_if_blocked;
+ };
++static_assert(sizeof(QueuedMessage) <= 16, "a parked wait keeps the message in 16 bytes");
+ 
+ static moodycamel::BlockingConcurrentQueue<QueuedMessage> external_messages {};
+ std::bitset<32> requeue_enabled;
+@@ -74,6 +76,7 @@ void dequeue_external_messages(RDRAM_ARG1) {
+     QueuedMessage to_send;
+     std::vector<QueuedMessage> requeued_messages{};
+     while (external_messages.try_dequeue(to_send)) {
++        if (to_send.mq == NULLPTR) continue;    // a save state's wake-up
+         if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false)) {
+             DBG_COUNT(1);
+             if (to_send.requeue_if_blocked) requeued_messages.push_back(to_send);
+@@ -98,6 +101,31 @@ size_t ultramodern_external_messages_queued() {
+     return external_messages.size_approx();
+ }
+ 
++// Save states (savestate.cpp): a parked wait's dequeue, a message put back,
++// and the empty message (no queue) that wakes a parked wait to look again.
++void ultramodern_ext_wait_dequeue(void* out16) {
++    QueuedMessage m;
++    external_messages.wait_dequeue(m);
++    memset(out16, 0, 16);
++    memcpy(out16, &m, sizeof(m));
++}
++
++void ultramodern_ext_requeue(const void* m16) {
++    QueuedMessage m;
++    memcpy(&m, m16, sizeof(m));
++    external_messages.enqueue(m);
++}
++
++void ultramodern_ext_enqueue_kick() {
++    external_messages.enqueue(QueuedMessage{ NULLPTR, NULLPTR, false, false });
++}
++
++bool ultramodern_ext_is_kick(const void* m16) {
++    QueuedMessage m;
++    memcpy(&m, m16, sizeof(m));
++    return m.mq == NULLPTR;
++}
++
+ void ultramodern_external_messages_clear() {
+     QueuedMessage m;
+     while (external_messages.try_dequeue(m)) {}
+@@ -128,7 +156,16 @@ void ultramodern::wait_for_external_message(RDRAM_ARG1) {
+     ultramodern::savestate::poll(PASS_RDRAM1);
+     QueuedMessage to_send;
+     DBG_COUNT(5);
+-    external_messages.wait_dequeue(to_send);
++    uint32_t parked_msg[4];
++    if (ultramodern::savestate::park_external(parked_msg)) {
++        memcpy(&to_send, parked_msg, sizeof(to_send));
++    }
++    else {
++        external_messages.wait_dequeue(to_send);
++    }
++    if (to_send.mq == NULLPTR) {
++        return;     // a save state's wake-up
++    }
+     if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false)) {
+         DBG_COUNT(1);
+         if (to_send.requeue_if_blocked) external_messages.enqueue(to_send);
+@@ -138,7 +175,7 @@ void ultramodern::wait_for_external_message(RDRAM_ARG1) {
+ void ultramodern::wait_for_external_message_timed(RDRAM_ARG u32 millis) {
+     ultramodern::savestate::poll(PASS_RDRAM1);
+     QueuedMessage to_send;
+-    if (external_messages.wait_dequeue_timed(to_send, std::chrono::milliseconds{millis})) {
++    if (external_messages.wait_dequeue_timed(to_send, std::chrono::milliseconds{millis}) && to_send.mq != NULLPTR) {
+         if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false) && to_send.requeue_if_blocked) {
+             external_messages.enqueue(to_send);
+         }
+diff --git a/ultramodern/src/savestate.cpp b/ultramodern/src/savestate.cpp
+index 504a0d5..1b05514 100644
+--- a/ultramodern/src/savestate.cpp
++++ b/ultramodern/src/savestate.cpp
+@@ -23,6 +23,10 @@ void ultramodern_timers_state_save(std::vector<uint8_t>& out);
+ bool ultramodern_timers_state_load(const uint8_t* data, size_t size);
+ size_t ultramodern_external_messages_queued();
+ size_t ultramodern_mem_size();
++void ultramodern_ext_wait_dequeue(void* out16);
++void ultramodern_ext_requeue(const void* m16);
++void ultramodern_ext_enqueue_kick();
++bool ultramodern_ext_is_kick(const void* m16);
+ void ultramodern_external_messages_clear();
+ 
+ #if defined(__3DS__) && defined(__arm__)
+@@ -174,6 +178,9 @@ int g_service_op = 0;
+ int g_service_slot = 0;
+ Result g_service_result = Result::None;
+ bool g_service_retry = false;
++// Set while a state is taken or loaded: a parked thread woken meanwhile waits
++// for the end before it runs.
++std::atomic<int> g_service_active{0};
+ 
+ struct Chunk {
+     uint32_t tag;
+@@ -258,21 +265,50 @@ inline uint8_t* park_top(int slot) { return g_pool[slot].park + kParkSize; }
+ 
+ UltraThreadContext* slot_ctx(int slot) { return reinterpret_cast<UltraThreadContext*>(g_pool[slot].ctx_mem); }
+ 
+-void park_body(void* p) {
+-    UltraThreadContext* c = static_cast<UltraThreadContext*>(p);
+-    c->running.wait();
+-    __atomic_store_n(&c->ss_parked, 0, __ATOMIC_SEQ_CST);
+-    us_ctx_restore(c->ss_regs, 1);
+-}
+-
+ extern "C" void svcSleepThread(long long ns);
+ 
+-void hold_body(void* p) {
++// A parked thread's wait, on its park stack, by its kind: then it goes on
++// at its saved registers. A loaded state can change the kind and registers
++// while it waits; it is then kicked (a running token or an empty external
++// message, and ss_kick) to look again.
++void wait_body(void* p) {
+     UltraThreadContext* c = static_cast<UltraThreadContext*>(p);
+-    // Until the request is done (or, should no thread ever take it, a while).
+-    for (int i = 0; i < 8000 && g_req_op.load() != 0; i++) svcSleepThread(1000000LL);
+-    // A loaded state may have had this thread waiting to be resumed.
+-    if (c->ss_kind == 0) c->running.wait();
++    for (;;) {
++        const int32_t kind = c->ss_kind;
++        if (kind == 0) {
++            c->running.wait();
++            while (g_service_active.load() != 0) svcSleepThread(1000000LL);
++            if (c->ss_kick > 0) { c->ss_kick = c->ss_kick - 1; continue; }
++            if (c->ss_kind != 0) continue;
++            break;
++        }
++        if (kind == 1) {
++            // Until the request is done (or, should no thread ever take it, a while).
++            for (int i = 0; i < 8000 && g_req_op.load() != 0; i++) svcSleepThread(1000000LL);
++            while (g_service_active.load() != 0) svcSleepThread(1000000LL);
++            if (c->ss_kind != 1) continue;
++            break;
++        }
++        if (kind == 3) {
++            uint32_t m[4];
++            ultramodern_ext_wait_dequeue(m);
++            while (g_service_active.load() != 0) svcSleepThread(1000000LL);
++            if (ultramodern_ext_is_kick(m)) {
++                if (c->ss_kick > 0) c->ss_kick = c->ss_kick - 1;
++                continue;
++            }
++            if (c->ss_kind != 3) {
++                // A loaded state has it waiting otherwise: the message is the queue's.
++                ultramodern_ext_requeue(m);
++                continue;
++            }
++            c->ss_kick = 0;
++            memcpy(c->ss_msg, m, sizeof(m));
++            break;
++        }
++        // 2: the state's taker, the one to finish the request.
++        break;
++    }
+     __atomic_store_n(&c->ss_parked, 0, __ATOMIC_SEQ_CST);
+     us_ctx_restore(c->ss_regs, 1);
+ }
+@@ -405,7 +441,6 @@ Result do_load(UltraThreadContext* self) {
+         h.pool_base != (uint32_t)(uintptr_t)g_pool || h.pool_slots != (uint32_t)kPoolSlots || h.stack_size != kStackSize) {
+         return fail(Result::Incompatible, "another build of the game");
+     }
+-    if (h.idle_slot != (uint32_t)self->ss_slot) return fail(Result::Incompatible, "another idle thread");
+     if (h.thread_count > (uint32_t)kPoolSlots) return fail(Result::Incompatible, "bad thread count");
+     // (kinds are checked below: the state's taker must be this thread)
+     std::vector<ThreadRec> threads(h.thread_count);
+@@ -418,7 +453,7 @@ Result do_load(UltraThreadContext* self) {
+         if (r.slot >= (uint32_t)kPoolSlots || !g_slots[r.slot].ctx_busy || (uint32_t)g_slots[r.slot].owner != r.owner) {
+             return fail(Result::Incompatible, "other game threads alive");
+         }
+-        if ((r.slot == h.idle_slot) != (r.kind == 2) || r.kind > 2) return fail(Result::Incompatible, "bad thread kinds");
++        if ((r.slot == h.idle_slot) != (r.kind == 2) || r.kind > 3) return fail(Result::Incompatible, "bad thread kinds");
+         uint32_t lo, hi;
+         stack_range(r.slot, r.regs[kRegSp], &lo, &hi);
+         if (lo != r.lo || hi != r.hi) return fail(Result::Incompatible, "bad stack range");
+@@ -447,6 +482,8 @@ Result do_load(UltraThreadContext* self) {
+     }
+ 
+     // From here the game is changed.
++    std::vector<int32_t> now_kinds(threads.size());
++    for (size_t i = 0; i < threads.size(); i++) now_kinds[i] = slot_ctx(threads[i].slot)->ss_kind;
+     bool ok = true;
+     for (const ThreadRec& r : threads) {
+         ok = ok && read_all(f, (void*)(uintptr_t)r.lo, r.hi - r.lo);
+@@ -464,16 +501,20 @@ Result do_load(UltraThreadContext* self) {
+     }
+     for (const ThreadRec& r : threads) {
+         UltraThreadContext* c = slot_ctx(r.slot);
+-        const int32_t now_kind = c->ss_kind;
+         memcpy(c->ss_regs, r.regs, sizeof(r.regs));
+         c->ss_int_mask = r.int_mask;
+         c->ss_kind = (int32_t)r.kind;
+-        // Waiting to be resumed now, held in the state: it goes on at once
+-        // (its park stack wakes and jumps to the state's registers). Held now
+-        // and waiting in the state: the hold sees the kind and waits.
+-        if (now_kind == 0 && r.kind == 1) c->running.signal();
+     }
+     ultramodern_external_messages_clear();
++    // Every parked thread looks at its (new) kind again: a kick through what
++    // it waits on now. The kinds were overwritten above; what each waits on
++    // is in now_kinds.
++    for (size_t i = 0; i < threads.size(); i++) {
++        UltraThreadContext* c = slot_ctx(threads[i].slot);
++        if (c == self) continue;
++        if (now_kinds[i] == 0) { c->ss_kick = c->ss_kick + 1; c->running.signal(); }
++        else if (now_kinds[i] == 3) { c->ss_kick = c->ss_kick + 1; ultramodern_ext_enqueue_kick(); }
++    }
+     for (const Chunk& c : chunks()) {
+         const uint8_t* d = nullptr;
+         size_t n = 0;
+@@ -493,8 +534,12 @@ void service_body(void* p) {
+     g_service_retry = false;
+     if (g_service_op == (int)Op::Save) g_service_result = do_save(self);
+     else g_service_result = do_load(self);
+-    // After a load the idle thread's registers are the state's.
+-    us_ctx_restore(self->ss_regs, 1);
++    g_service_active.store(0);
++    // The state's taker goes on in poll and finishes the request; after a
++    // load that took it elsewhere, this thread waits as the state has it.
++    if (self->ss_kind == 2) us_ctx_restore(self->ss_regs, 1);
++    __atomic_store_n(&self->ss_parked, 1, __ATOMIC_SEQ_CST);
++    us_jump_to_stack(park_top(self->ss_slot), wait_body, self);
+ }
+ 
+ // Every game thread but `self` parked, and none half started or ending.
+@@ -598,6 +643,14 @@ void poll(RDRAM_ARG1) {
+     if (std::chrono::steady_clock::now() - g_req_start > std::chrono::seconds(5)) {
+         fprintf(stderr, "savestate: no safe moment in 5 s (rsp idle %d, messages %u, retries %d)\n", ultramodern_rsp_idle() ? 1 : 0,
+                 (unsigned)ultramodern_external_messages_queued(), g_retries);
++        for (int i = 0; i < kPoolSlots; i++) {
++            if (!g_slots[i].ctx_busy && !g_slots[i].stack_busy) continue;
++            const UltraThreadContext* c = g_slots[i].ctx_busy ? slot_ctx(i) : nullptr;
++            const OSThread* t = g_slots[i].owner != NULLPTR ? TO_PTR(OSThread, g_slots[i].owner) : nullptr;
++            fprintf(stderr, "savestate:  slot %d thread %d pri %d state %d: %s%s\n", i, t ? (int)t->id : -1, t ? (int)t->priority : -1,
++                    t ? (int)t->state : -1, c == nullptr ? "ending" : c->ss_parked ? (c->ss_kind == 1 ? "held" : "parked") : "running",
++                    c != nullptr && TO_PTR(OSThread, ultramodern::this_thread())->context == c ? " (this one)" : "");
++        }
+         finish(Result::Timeout);
+         return;
+     }
+@@ -606,7 +659,14 @@ void poll(RDRAM_ARG1) {
+         finish(Result::Unsupported);
+         return;
+     }
+-    if (!ultramodern_rsp_idle() || ultramodern_external_messages_queued() != 0 || !threads_quiet(self)) {
++    if (!ultramodern_rsp_idle() || ultramodern_external_messages_queued() != 0) {
++        return;
++    }
++    // From here a parked thread that wakes waits for the service's end, so
++    // the threads found parked stay so.
++    g_service_active.store(1);
++    if (!threads_quiet(self)) {
++        g_service_active.store(0);
+         return;
+     }
+     g_service_op = op;
+@@ -639,7 +699,7 @@ void hold_point(RDRAM_ARG1) {
+     c->ss_kind = 1;
+     if (us_ctx_save(c->ss_regs) == 0) {
+         __atomic_store_n(&c->ss_parked, 1, __ATOMIC_SEQ_CST);
+-        us_jump_to_stack(park_top(c->ss_slot), hold_body, c);
++        us_jump_to_stack(park_top(c->ss_slot), wait_body, c);
+     }
+     ultramodern::set_int_mask(TO_PTR(OSThread, ultramodern::this_thread())->context->ss_int_mask);
+ #else
+@@ -647,6 +707,28 @@ void hold_point(RDRAM_ARG1) {
+ #endif
+ }
+ 
++bool park_external(void* out) {
++#ifdef UM_SAVESTATES
++    uint8_t* rdram = g_rdram;
++    if (!ultramodern::is_game_thread() || ultramodern::this_thread() == NULLPTR) return false;
++    UltraThreadContext* c = TO_PTR(OSThread, ultramodern::this_thread())->context;
++    if (c == nullptr || c->ss_slot < 0) return false;
++    c->ss_int_mask = ultramodern::get_int_mask();
++    c->ss_kind = 3;
++    if (us_ctx_save(c->ss_regs) == 0) {
++        __atomic_store_n(&c->ss_parked, 1, __ATOMIC_SEQ_CST);
++        us_jump_to_stack(park_top(c->ss_slot), wait_body, c);
++    }
++    c = TO_PTR(OSThread, ultramodern::this_thread())->context;
++    ultramodern::set_int_mask(c->ss_int_mask);
++    memcpy(out, c->ss_msg, sizeof(c->ss_msg));
++    return true;
++#else
++    (void)out;
++    return false;
++#endif
++}
++
+ UltraThreadContext* alloc_thread_context(PTR(OSThread) owner) {
+ #ifdef UM_SAVESTATES
+     {
+@@ -715,7 +797,7 @@ __attribute__((noinline)) void park(UltraThreadContext* c) {
+         c->ss_kind = 0;
+         if (us_ctx_save(c->ss_regs) == 0) {
+             __atomic_store_n(&c->ss_parked, 1, __ATOMIC_SEQ_CST);
+-            us_jump_to_stack(park_top(c->ss_slot), park_body, c);
++            us_jump_to_stack(park_top(c->ss_slot), wait_body, c);
+         }
+         ultramodern::set_int_mask(c->ss_int_mask);
+         return;
+-- 
+2.43.0
+

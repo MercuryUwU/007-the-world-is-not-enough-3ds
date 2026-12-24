@@ -1,0 +1,21 @@
+007 The World Is Not Enough (Europe) 3DS v0.1 build (Linux) - from-scratch recomp, no decomp/PC port exists
+ROM: Europe (En,Fr,De), NO7P rev 0, 32 MB, md5 34ab1dea3111a233a8b5c5679de22e83, XXH3 0x6b36908aa832e041.
+Layout found: entry 0x80000400, main ROM 0x1000-0xD8780 (CPU text to 0x800AC6B0), 16 overlays ROM 0xD8780-0xF9D30
+all run at 0x80118FB0 (table at ROM 0xC4318: bss start, bss end, rom start, rom end), F3DEX2 fifo 2.08 graphics,
+custom voice-list audio microcode (text 0x800ADB10, 0xF30 bytes, IMEM 0x1080), EEPROM saves.
+1. Functions: spimdisasm singleFileDisasm (main: --start 0x1000 --end 0xAD2B0 --vram 0x80000400 --function-info;
+   each overlay: --vram 0x80118FB0, text end in tools/gen_syms.py) -> tools/main_funcs.csv, tools/ovl_funcs/*.csv.
+   libultra names: shygoo/n64sym -s -t on a RAM image (main copied to 0x400) -> tools/n64sym_main.txt.
+   python3 tools/gen_syms.py (edit its work paths) -> config/twine.syms.toml (splits, data-not-code, extra names).
+2. lib/N64ModernRuntime = cdf5abb; lib/rt64-3ds = oneup03/rt64-3ds 7cfc856 + rt64-3ds/0001 (save-state UI);
+   nmr-patches/apply.sh lib/N64ModernRuntime, then git am nmr/*.patch (same stack as the 1080 port).
+   Build N64Recomp + RSPRecomp from lib/N64ModernRuntime/N64Recomp (host cmake).
+3. rom.z64 next to config/; cd config; N64Recomp twine.toml; RSPRecomp audio_ucode.toml;
+   platform/3ds/fix_generated.sh build/RecompiledFuncs (ROM-read wrapper for overlay registration).
+4. cmake -S platform/3ds -B build-3ds -G Ninja -DCMAKE_TOOLCHAIN_FILE=<abs>/lib/rt64-3ds/cmake/devkitARM-3ds.cmake
+   -DPICASSO_EXE/-DBIN2S_EXE/-DSMDHTOOL_EXE/-DTDSXTOOL_EXE (devkitPro tools) -DBANNERTOOL_EXE -DMAKEROM_EXE ;
+   cmake --build build-3ds ; cmake --build build-3ds --target TWINE3DS_cia
+Fixes needed: bltzal $zero PC-relative tricks in the hand-written audio mixer (8009DF90-8009FA00) -> instruction
+patches; 800CF9D0 (cache loop in .data) stubbed; viMgrMain/send_mesg/handle_CpU named so they are ignored;
+__osViSwapContext (game calls it after osViSwapBuffer) and Controller/GB Pak internals stubbed (recomp_api_3ds.cpp).
+Not tested on hardware or in an emulator. Stereo rules are generic (perspective = world, ortho = HUD).

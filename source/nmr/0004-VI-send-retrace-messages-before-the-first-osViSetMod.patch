@@ -1,0 +1,32 @@
+From bc6d40b1e47171cab92c4004cd6f819d853d39c7 Mon Sep 17 00:00:00 2001
+From: port <port@localhost>
+Date: Tue, 22 Dec 2026 16:21:25 +0000
+Subject: [PATCH] VI: send retrace messages before the first osViSetMode
+
+---
+ ultramodern/src/events.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
+index 736870c..2a2f8b5 100644
+--- a/ultramodern/src/events.cpp
++++ b/ultramodern/src/events.cpp
+@@ -77,7 +77,14 @@ static struct {
+             ViState* next_state = get_next_state();
+             const OSViMode* next_mode = next_state->mode;
+             if (next_mode == nullptr) {
+-                // Skip the update if the next mode hasn't been set yet.
++                // No mode yet: the registers stay, but the VI still interrupts
++                // (as on the N64, where the VI manager starts with a default
++                // mode). A game that waits for retraces before its first
++                // osViSetMode, like 007 The World Is Not Enough, gets them.
++                ViState* cur = get_cur_state();
++                cur->mq = next_state->mq;
++                cur->msg = next_state->msg;
++                cur->retrace_count = next_state->retrace_count;
+                 return;
+             }
+ 
+-- 
+2.43.0
+

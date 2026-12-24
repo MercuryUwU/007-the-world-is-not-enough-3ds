@@ -1,0 +1,69 @@
+From fb9f60184302478c2787b12facdbe2213e287740 Mon Sep 17 00:00:00 2001
+From: port <port@localhost>
+Date: Tue, 22 Dec 2026 18:53:47 +0000
+Subject: [PATCH] VI: settable retrace rate (50 for PAL games)
+
+---
+ N64Recomp                                       | 2 +-
+ ultramodern/include/ultramodern/ultramodern.hpp | 3 +++
+ ultramodern/src/events.cpp                      | 9 +++++++--
+ 3 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/N64Recomp b/N64Recomp
+index 179a562..684b4c9 160000
+--- a/N64Recomp
++++ b/N64Recomp
+@@ -1 +1 @@
+-Subproject commit 179a5620ebbf5b024b07e90230f12f7b599875e5
++Subproject commit 684b4c96d3f8bddd4165690ac4573557262a1232
+diff --git a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
+index e60f39c..e936a67 100644
+--- a/ultramodern/include/ultramodern/ultramodern.hpp
++++ b/ultramodern/include/ultramodern/ultramodern.hpp
+@@ -203,6 +203,9 @@ void send_si_message();
+ // display list's DP completion is held, and it is sent when the bit clears.
+ void set_dp_frozen(bool frozen);
+ uint32_t get_speed_multiplier();
++// VI retraces per second (default 60; 50 for PAL games).
++void set_vi_rate(uint32_t hz);
++uint32_t get_vi_rate();
+ 
+ // Time
+ std::chrono::high_resolution_clock::time_point get_start();
+diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
+index 2a2f8b5..fa859d0 100644
+--- a/ultramodern/src/events.cpp
++++ b/ultramodern/src/events.cpp
+@@ -197,6 +197,11 @@ void set_dummy_vi(bool odd);
+ 
+ extern "C" volatile uint32_t ultramodern_dbg_counts[8];   // mesgqueue.cpp
+ 
++// Retraces per second: 60 (NTSC/MPAL), 50 for a PAL game.
++static std::atomic<uint32_t> vi_rate_hz{60};
++void ultramodern::set_vi_rate(uint32_t hz) { vi_rate_hz.store(hz); }
++uint32_t ultramodern::get_vi_rate() { return vi_rate_hz.load(); }
++
+ void vi_thread_func() {
+     ultramodern::set_native_thread_name("VI Thread");
+     // This thread should be prioritized over every other thread in the application, as it's what allows
+@@ -209,7 +214,7 @@ void vi_thread_func() {
+     while (!exited) {
+         ultramodern_dbg_counts[4] = ultramodern_dbg_counts[4] + 1;
+         // Determine the next VI time (more accurate than adding 16ms each VI interrupt)
+-        auto next = ultramodern::get_start() + (total_vis * 1000000us) / (60 * ultramodern::get_speed_multiplier());
++        auto next = ultramodern::get_start() + (total_vis * 1000000us) / (vi_rate_hz.load() * ultramodern::get_speed_multiplier());
+         //if (next > std::chrono::high_resolution_clock::now()) {
+         //    printf("Sleeping for %" PRIu64 " us to get from %" PRIu64 " us to %" PRIu64 " us \n",
+         //        (next - std::chrono::high_resolution_clock::now()) / 1us,
+@@ -226,7 +231,7 @@ void vi_thread_func() {
+         ultramodern::sleep_until(next);
+         auto time_now = ultramodern::time_since_start();
+         // Calculate how many VIs have passed
+-        uint64_t new_total_vis = (time_now * (60 * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
++        uint64_t new_total_vis = (time_now * (vi_rate_hz.load() * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
+         if (new_total_vis > total_vis + 1) {
+             //printf("Skipped % " PRId64 " frames in VI interupt thread!\n", new_total_vis - total_vis - 1);
+         }
+-- 
+2.43.0
+

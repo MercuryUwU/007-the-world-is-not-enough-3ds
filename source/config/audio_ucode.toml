@@ -1,0 +1,9 @@
+# 007 TWINE's audio microcode (a voice-list ucode, not libaudio's aspMain):
+# text at 0x800ADB10 in RDRAM, loaded to IMEM 0x1080 by rspboot.
+text_offset = 0xAE710
+text_size = 0xF30
+text_address = 0x04001080
+rom_file_path = "../rom.z64"
+output_file_path = "../build/rsp/twine_audio.cpp"
+output_function_name = "twine_audio_ucode"
+extra_indirect_branch_targets = []

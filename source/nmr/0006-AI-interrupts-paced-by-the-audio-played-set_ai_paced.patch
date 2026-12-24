@@ -1,0 +1,92 @@
+From 3ea047d07e6743cda28fd91d5ead4eaa345d5c31 Mon Sep 17 00:00:00 2001
+From: port <port@localhost>
+Date: Wed, 23 Dec 2026 20:15:26 +0000
+Subject: [PATCH] AI: interrupts paced by the audio played (set_ai_paced)
+
+---
+ .../include/ultramodern/ultramodern.hpp       | 11 +++++++++++
+ ultramodern/src/audio.cpp                     |  5 +++++
+ ultramodern/src/events.cpp                    | 19 +++++++++++++++++--
+ 3 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
+index e936a67..de726ad 100644
+--- a/ultramodern/include/ultramodern/ultramodern.hpp
++++ b/ultramodern/include/ultramodern/ultramodern.hpp
+@@ -225,6 +225,17 @@ void init_audio();
+ void set_audio_frequency(uint32_t freq);
+ void queue_audio_buffer(RDRAM_ARG PTR(s16) audio_data, uint32_t byte_count);
+ uint32_t get_remaining_audio_bytes();
++// The size of the last buffer the game queued (osAiSetNextBuffer), and the
++// audio frequency it set.
++uint32_t last_audio_buffer_bytes();
++uint32_t audio_sample_rate();
++// AI interrupts paced by the audio played (off by default: one AI message
++// a VI). On the N64 the AI interrupts as each buffer starts playing; a game
++// that queues one small buffer per interrupt (007 The World Is Not Enough:
++// 192 frames, ~2.3 a VI) needs that many messages or it starves the audio.
++// On, each VI sends as many AI messages (up to 3) as buffers of the last
++// size it takes to bring the queued audio up to about 2.5 VIs.
++void set_ai_paced(bool on);
+ 
+ struct audio_callbacks_t {
+     using queue_samples_t = void(int16_t*, size_t);
+diff --git a/ultramodern/src/audio.cpp b/ultramodern/src/audio.cpp
+index 51611bf..392383b 100644
+--- a/ultramodern/src/audio.cpp
++++ b/ultramodern/src/audio.cpp
+@@ -68,9 +68,14 @@ void ultramodern::flush_audio_buffers(RDRAM_ARG uint32_t completed) {
+     }
+ }
+ 
++static std::atomic_uint32_t last_buffer_bytes = 0;
++uint32_t ultramodern::last_audio_buffer_bytes() { return last_buffer_bytes; }
++uint32_t ultramodern::audio_sample_rate() { return sample_rate; }
++
+ void ultramodern::queue_audio_buffer(RDRAM_ARG PTR(int16_t) audio_data_, uint32_t byte_count) {
+     // Ensure that the byte count is an integer multiple of samples.
+     assert((byte_count & 1) == 0);
++    last_buffer_bytes = byte_count;
+ 
+     if (ultramodern::async_audio_tasks()) {
+         const uint32_t submitted = ultramodern::audio_tasks_submitted();
+diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
+index fa859d0..9316e3f 100644
+--- a/ultramodern/src/events.cpp
++++ b/ultramodern/src/events.cpp
+@@ -199,6 +199,8 @@ extern "C" volatile uint32_t ultramodern_dbg_counts[8];   // mesgqueue.cpp
+ 
+ // Retraces per second: 60 (NTSC/MPAL), 50 for a PAL game.
+ static std::atomic<uint32_t> vi_rate_hz{60};
++static std::atomic<bool> ai_paced{false};
++void ultramodern::set_ai_paced(bool on) { ai_paced.store(on); }
+ void ultramodern::set_vi_rate(uint32_t hz) { vi_rate_hz.store(hz); }
+ uint32_t ultramodern::get_vi_rate() { return vi_rate_hz.load(); }
+ 
+@@ -272,8 +274,21 @@ void vi_thread_func() {
+                 remaining_retraces = cur_state->retrace_count;
+             }
+             if (events_context.ai.mq != NULLPTR) {
+-                // Send a message to the VI queue, and do not set it to be requeued if the queue was full for the same reason as the VI message above.
+-                ultramodern::enqueue_external_message_src(events_context.ai.mq, events_context.ai.msg, false, ultramodern::EventMessageSource::Ai);
++                int ai_messages = 1;
++                if (ai_paced.load()) {
++                    const uint32_t buf = ultramodern::last_audio_buffer_bytes();
++                    if (buf > 0) {
++                        const uint32_t per_vi = ultramodern::audio_sample_rate() * 4 / vi_rate_hz.load();
++                        const uint32_t target = per_vi * 5 / 2;
++                        const uint32_t have = ultramodern::get_remaining_audio_bytes() + ultramodern::pending_audio_bytes();
++                        ai_messages = have >= target ? 0 : (int)((target - have + buf - 1) / buf);
++                        if (ai_messages > 3) ai_messages = 3;
++                    }
++                }
++                for (int i = 0; i < ai_messages; i++) {
++                    // Send a message to the VI queue, and do not set it to be requeued if the queue was full for the same reason as the VI message above.
++                    ultramodern::enqueue_external_message_src(events_context.ai.mq, events_context.ai.msg, false, ultramodern::EventMessageSource::Ai);
++                }
+             }
+         }
+ 
+-- 
+2.43.0
+

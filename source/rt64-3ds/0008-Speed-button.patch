@@ -1,0 +1,190 @@
+From 79de9ca0081556dc627dc4b1c916bb823de22b7c Mon Sep 17 00:00:00 2001
+From: port <port@localhost>
+Date: Wed, 23 Dec 2026 15:13:04 +0000
+Subject: [PATCH 8/9] Speed button for turn-based games
+ (GameDesc::on_vi_speed); the last run's log kept as log-prev.txt
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VsDqmn5X8wuKwvC9Y7AfLF
+---
+ src/platform/log.cpp              |  5 +++++
+ src/platform/recomp3ds.h          |  6 ++++++
+ src/platform/recomp3ds_internal.h |  2 ++
+ src/platform/recomp3ds_run.cpp    |  3 +++
+ src/platform/settings_menu.cpp    | 22 ++++++++++++++++++----
+ tools/panel_preview/preview.cpp   | 13 +++++++++++++
+ 6 files changed, 47 insertions(+), 4 deletions(-)
+
+diff --git a/src/platform/log.cpp b/src/platform/log.cpp
+index c59327d..3937a01 100644
+--- a/src/platform/log.cpp
++++ b/src/platform/log.cpp
+@@ -230,6 +230,11 @@ void recomp3ds::log_init(const char* base_path) {
+     LightLock_Init(&g_ring_lock);
+     char path[192];
+     snprintf(path, sizeof(path), "%s/log.txt", base_path);
++    // The last run's log is kept: a fault gone after a restart is in it.
++    char prev[200];
++    snprintf(prev, sizeof(prev), "%s/log-prev.txt", base_path);
++    remove(prev);
++    rename(path, prev);
+     g_file = fopen(path, "w");
+     // 3dslink owns stdout and stderr through its own socket devoptab; leave
+     // that alone.
+diff --git a/src/platform/recomp3ds.h b/src/platform/recomp3ds.h
+index 6a1648b..e4c6e7a 100644
+--- a/src/platform/recomp3ds.h
++++ b/src/platform/recomp3ds.h
+@@ -184,6 +184,12 @@ struct GameDesc {
+     // Optional: game-specific numbers appended to the once-a-second stats
+     // line (e.g. the game's own VI counter and frame pacing).
+     void (*append_stats)(const uint8_t* rdram, char* buf, size_t size) = nullptr;
++    // Optional: a turn-based game's 2x speed. Called at every retrace, on the
++    // VI thread, with whether the player has it on; the game's port makes the
++    // game's logic run that fast (Super Robot Taisen 64 lowers its count of
++    // retraces a frame). Set, the touch panel has a Speed button under the
++    // slots and the settings a Game speed row ("game_speed").
++    void (*on_vi_speed)(uint8_t* rdram, bool fast) = nullptr;
+     // Optional: the game's button map (null: the default in input_hid.cpp).
+     const ButtonMap* button_map = nullptr;
+     size_t button_map_count = 0;
+diff --git a/src/platform/recomp3ds_internal.h b/src/platform/recomp3ds_internal.h
+index 1228229..5236331 100644
+--- a/src/platform/recomp3ds_internal.h
++++ b/src/platform/recomp3ds_internal.h
+@@ -227,6 +227,8 @@ namespace recomp3ds {
+     // console was cleared); the game thread reads what is held.
+     // over_hud: the game's HUD is on the touch screen (GameDesc::touch_area_hud).
+     void touch_pad_update(bool shown, bool over_hud, bool contact, int x, int y, bool redraw);
++    // The Speed button (GameDesc::on_vi_speed): whether 2x is on.
++    bool game_speed_2x();
+     void touch_pad_set_hud_area(int col, int row, int cols, int rows);
+     uint16_t touch_pad_held();
+     // The player's two touch buttons (the Controls page), N64 buttons each
+diff --git a/src/platform/recomp3ds_run.cpp b/src/platform/recomp3ds_run.cpp
+index 8c1979a..b5cf651 100644
+--- a/src/platform/recomp3ds_run.cpp
++++ b/src/platform/recomp3ds_run.cpp
+@@ -1355,6 +1355,9 @@ int recomp3ds::run(const GameDesc& desc) {
+     gfx_callbacks.update_gfx = update_gfx;
+ 
+     ultramodern::events::callbacks_t events_callbacks{};
++    if (desc.on_vi_speed != nullptr) {
++        events_callbacks.vi_callback = +[]() { if (g_rdram != nullptr) g_desc->on_vi_speed(g_rdram, recomp3ds::game_speed_2x()); };
++    }
+     ultramodern::error_handling::callbacks_t error_callbacks{};
+     error_callbacks.message_box = message_box;
+     ultramodern::threads::callbacks_t threads_callbacks{};
+diff --git a/src/platform/settings_menu.cpp b/src/platform/settings_menu.cpp
+index 6df1450..cab2321 100644
+--- a/src/platform/settings_menu.cpp
++++ b/src/platform/settings_menu.cpp
+@@ -360,6 +360,7 @@ void blank_rows(int from, int to) {
+ // (the game's name, the frame rate and the cores' load, the SELECT hint).
+ // Off leaves the touch buttons, the alerts and the menu itself.
+ int g_perf_monitor = 1;
++const char* const kSpeedNames[] = { "Normal", "2x" };
+ const char* const kPerfMonitorNames[] = { "Off", "On" };
+ const char* g_game_name = "";
+ void apply_perf_monitor(int v) {
+@@ -634,6 +635,8 @@ void reset_controls(void*, int) {
+ // slot, then Save state and Load state, which act on a press of left or
+ // right. The outcome shows on the page's note line.
+ int g_state_slot = 1;
++int g_speed = 0;                        // GameDesc::on_vi_speed: 0 normal, 1 2x (the VI thread reads it)
++bool g_speed_button = false;
+ int g_state_save_value = 0, g_state_load_value = 0;
+ const char* const kStateSlotNames[] = { "1", "2", "3" };
+ const char* const kStateActNames[] = { "Tap", "Tap" };   // a tap on the value or left/right acts
+@@ -949,7 +952,7 @@ u64 g_toast_until = 0;
+ bool g_slot_used[4] = {};               // read when the home page opens and after a save: the card is slow
+ 
+ enum PanelAction {
+-    ActNone, ActSave, ActLoad, ActSlot, ActQuit, ActResume, ActClose,
++    ActNone, ActSave, ActLoad, ActSlot, ActSpeed, ActQuit, ActResume, ActClose,
+     ActTab, ActLabel, ActUp, ActDown, ActDec, ActInc,
+ };
+ 
+@@ -984,13 +987,16 @@ void make_home(Page& p) {
+     }
+     panel_header(p);
+     panel_status(p, 8, 24, 304, g_panel_hint);
+-    p.add(8, 48, 149, 112, kGreen, "Save", ActSave);
+-    p.add(163, 48, 149, 112, kCyan, "Load", ActLoad);
++    // The Speed button takes its row from the others.
++    const int act_h = g_speed_button ? 80 : 112, slot_y = g_speed_button ? 136 : 170, slot_h = g_speed_button ? 44 : 60;
++    p.add(8, 48, 149, act_h, kGreen, "Save", ActSave);
++    p.add(163, 48, 149, act_h, kCyan, "Load", ActLoad);
+     for (int i = 1; i <= 3; i++) {
+         snprintf(s, sizeof(s), "Slot %d: %s", i, g_slot_used[i] ? "saved" : "empty");
+-        Widget& w = p.add(8 + (i - 1) * 103, 170, 98, 60, i == g_state_slot ? kAmber : kDim, s, ActSlot, i);
++        Widget& w = p.add(8 + (i - 1) * 103, slot_y, 98, slot_h, i == g_state_slot ? kAmber : kDim, s, ActSlot, i);
+         w.small_font = true;
+     }
++    if (g_speed_button) p.add(8, 188, 304, 44, g_speed != 0 ? kRed : kBlue, g_speed != 0 ? "Speed: 2x" : "Speed: Normal", ActSpeed);
+ }
+ 
+ // The menu's pages: the tabs, seven rows (kSlots, scrolled by g_top) of a
+@@ -1056,6 +1062,11 @@ void panel_act(int action, int arg) {
+             g_state_slot = arg;
+             save();                     // no menu to close: written now
+             break;
++        case ActSpeed:
++            g_speed = g_speed != 0 ? 0 : 1;
++            fprintf(stderr, "settings: game_speed=%d\n", g_speed);
++            save();
++            break;
+         case ActClose: recomp3ds::settings_menu_toggle(); break;
+         case ActTab: touch_act({ TouchTab, arg }); break;
+         case ActLabel: touch_act({ TouchLabel, arg }); break;
+@@ -1312,6 +1323,8 @@ void recomp3ds::settings_menu_init(const char* base_path, const GameDesc& desc)
+         g_panel_hint = desc.panel_hint != nullptr ? desc.panel_hint : "SELECT: settings   HOME: quit";
+     }
+     const int state_page = g_panel ? recomp3ds::PageCount : PageGame;
++    g_speed_button = desc.on_vi_speed != nullptr;
++    if (g_speed_button) add_row({ "game_speed", "Game speed", 0, 1, &g_speed, kSpeedNames, false, nullptr, nullptr, PageGame, 1, nullptr });
+     add_row({ "state_slot", "State slot", 1, 3, &g_state_slot, kStateSlotNames, false, nullptr, nullptr, state_page, 1, nullptr });
+     add_row({ "state_save", "Save state", 0, 1, &g_state_save_value, kStateActNames, false, nullptr, nullptr, state_page, 1, nullptr,
+               true, state_act, (void*)1 });
+@@ -1415,6 +1428,7 @@ int recomp3ds::settings_cores() { return g_cores; }
+ bool recomp3ds::settings_debug_rows() { return g_debug_rows != 0; }
+ bool recomp3ds::settings_perf_monitor() { return g_perf_monitor != 0; }
+ bool recomp3ds::hud_on_bottom() { return g_hud_supported && g_hud_bottom != 0; }
++bool recomp3ds::game_speed_2x() { return __atomic_load_n(&g_speed, __ATOMIC_RELAXED) != 0; }
+ bool recomp3ds::settings_menu_open() { return g_open; }
+ int recomp3ds::settings_debug_capture() { return g_debug_capture; }
+ const recomp3ds::DebugSettings& recomp3ds::debug_settings() { return g_dbg; }
+diff --git a/tools/panel_preview/preview.cpp b/tools/panel_preview/preview.cpp
+index 75e40cf..56222ba 100644
+--- a/tools/panel_preview/preview.cpp
++++ b/tools/panel_preview/preview.cpp
+@@ -107,6 +107,8 @@ int main(int argc, char** argv) {
+     d.render.game_name = l.name;
+     d.render.frame_interpolation = true;
+     d.panel_color = l.color;
++    const bool speed = strcmp(l.id, "srw64") == 0;
++    if (speed) d.on_vi_speed = [](uint8_t*, bool) {};
+     using namespace recomp3ds;
+     static const TouchButton kTouch[] = { { "A", N64_A, N64_A }, { "B", N64_B, N64_B }, { "START", N64_START, N64_START }, { "Z", N64_Z, N64_Z },
+         { "R", N64_R, N64_R, true }, { "C-Up", N64_CUP, N64_CUP, true }, { "C-Down", N64_CDOWN, N64_CDOWN, true }, { "C-Left", N64_CLEFT, N64_CLEFT, true } };
+@@ -116,6 +118,17 @@ int main(int argc, char** argv) {
+     settings_panel_fps(30);
+     frames(2);
+     shot(out + "/" + l.id + "-home.ppm");
++    if (speed) {                                                // the Speed button (GameDesc::on_vi_speed)
++        CHECK(!game_speed_2x());
++        tap(160, 210);
++        CHECK(game_speed_2x());
++        shot(out + "/srw64-2x.ppm");
++        tap(260, 158); tap(80, 90);                             // slot 3, Save, in their places above it
++        CHECK(g_ss_op == (int)ultramodern::savestate::Op::Save && g_ss_slot == 3);
++        tap(160, 210);
++        CHECK(!game_speed_2x());
++        return g_failed != 0;
++    }
+     if (argc > 2 && atoi(argv[2]) != 0) return 0;
+ 
+     const int before = g_draws;
+-- 
+2.43.0
+

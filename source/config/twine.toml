@@ -1,0 +1,31 @@
+# N64Recomp config: 007 The World Is Not Enough (Europe, NO7P), from scratch
+# (symbols from spimdisasm's function analysis + n64sym's libultra names).
+[input]
+entrypoint = 0x80000400
+symbols_file_path = "twine.syms.toml"
+rom_file_path = "../rom.z64"
+output_func_path = "../build/RecompiledFuncs"
+functions_per_output_file = 200
+
+[patches]
+# 800CF9D0: a data-cache writeback loop kept in .data (nothing to do on the host)
+stubs = ["func_800CF9D0"]
+ignored = []
+
+# The hand-written audio routines (8009DF90-8009FA00) read their own tables and
+# function pointers PC-relatively: "bltzal $zero" (never taken) only sets $ra.
+# Each becomes lui/addiu of that $ra.
+instruction = [
+    { func = "func_8009F400", vram = 0x8009F410, value = 0x3C1F800A },
+    { func = "func_8009F400", vram = 0x8009F414, value = 0x27FFF418 },
+    { func = "func_8009F4F4", vram = 0x8009F51C, value = 0x3C1F800A },
+    { func = "func_8009F4F4", vram = 0x8009F520, value = 0x27FFF524 },
+    { func = "func_8009F774", vram = 0x8009F7D4, value = 0x3C1F800A },
+    { func = "func_8009F774", vram = 0x8009F7D8, value = 0x27FFF7DC },
+    { func = "func_8009F774", vram = 0x8009F7F8, value = 0x3C1F800A },
+    { func = "func_8009F774", vram = 0x8009F7FC, value = 0x27FFF800 },
+    { func = "func_8009F774", vram = 0x8009F81C, value = 0x3C1F800A },
+    { func = "func_8009F774", vram = 0x8009F820, value = 0x27FFF824 },
+    { func = "func_8009F774", vram = 0x8009F840, value = 0x3C1F800A },
+    { func = "func_8009F774", vram = 0x8009F844, value = 0x27FFF848 },
+]
