@@ -12,7 +12,7 @@ Donations are very much appreciated, but never required: ☕ [ko-fi.com/mercuryu
 
 ## Download
 
-- [Download 1.0 (.zip)](downloads/TWINE-3DS-v1.0.zip): `.cia` for FBI and `.3dsx` for the Homebrew Launcher.
+- [Download 1.0 (.zip)](https://github.com/MercuryUwU/007-the-world-is-not-enough-3ds/raw/main/downloads/TWINE-3DS-v1.0.zip): `.cia` for FBI and `.3dsx` for the Homebrew Launcher.
 
 **No ROM is included.** You need your own copy: 007 The World Is Not Enough (Europe) (En,Fr,De), 32 MB, game code NO7P, md5 `34ab1dea3111a233a8b5c5679de22e83`. No other region works.
 
